@@ -1,0 +1,91 @@
+# TD-Tool (Technical Director's Tool)
+
+A cross-platform **Rust + GPUI** rebuild of [`renderwalk/TD-Tool`](https://github.com/renderwalk/TD-Tool), originally written in Python 2.6 + wxPython.
+
+Built for macOS, Windows, and Linux as a single native GPU-accelerated binary with zero runtime dependencies.
+
+## Features
+
+### 1. Project Builder
+- **Multiple Folder Templates**: Ships with **Classic TD-Tool** (`Blender`, `Render`, `Textures`, `SourceImages`, `Reference`, `AE`), **3D / VFX Production**, and **Motion Graphics**, plus custom user templates saved persistently.
+- **Interactive Tree Editor**: Add nested or top-level folders, rename, remove, sort alphabetically (`A–Z`), and catch duplicate/invalid folder names automatically.
+- **Live Creation Preview**: Inspect every relative path with `[NEW]` vs `[EXISTS]` badges before writing to disk.
+- **Legacy XML Import**: Load original `user_paths.xml` files directly into a template.
+
+### 2. Folder Sync
+- **Built-In Cross-Platform Engine**: Pure Rust directory mirroring that works identically on macOS, Windows, and Linux — no `rsync` installation required. Compares size and modification timestamps, supports dry-run previews, optional `--delete`, timestamp preservation, exclude patterns, live progress, and instant cancellation.
+- **External `rsync` CLI Mode**: Optionally switch to system or custom-path `rsync` (with `-av`, `--delete`, `-E` macOS extended attributes, `--dry-run`, custom flags, live stdout/stderr streaming, and Stop).
+
+### 3. Sequence Renamer
+- **Sequential Mode**: Base name, Start #, Step, Zero-padding, and Separator (`_`, `-`, `.`, or none).
+- **Existing Name Mode**: Prefix, Suffix, and Find & Replace (plain text or regular expressions), handling multi-dot filenames safely.
+- **Live Dry-Run Preview Table**: Shows exact before/after names with natural sorting (`img_2.exr` before `img_10.exr`), extension filtering, and automatic conflict/overwrite detection.
+- **Copy or In-Place + Undo**: Safe two-phase rename supports overlapping frame shifts (e.g. `001..010` -> `002..011`), and **Undo Last Batch** cleanly reverses completed operations.
+- **Drag & Drop**: Drop any folder (or file inside a folder) directly onto the panel.
+
+### 4. Render Queue
+- **Blender & Generic CLI Support**: Auto-detects installed Blender executables across macOS (`.app` bundles), Windows, and Linux, and persists your chosen renderer path.
+- **Flexible Render Modes**: Animation (`-a`), Single Frame (`-f N`), or Frame Range (`-s START -e END -j STEP -a`), plus Render Engine override (`Cycles`, `EEVEE Next`, `Workbench`), Output Folder + Filename pattern, and custom CLI flags.
+- **Drag & Drop + Queue Controls**: Drop `.blend` files onto the panel to queue them immediately, reorder pending jobs, retry failed jobs, and stop an active render cleanly.
+- **Live Renderer Console**: Streams stdout and stderr live while jobs execute sequentially in the background.
+
+### 5. Batch Transcoder
+- **Video → Video (FFmpeg)**: One-click presets tailored for TD workflows — QuickTime ProRes → **MP4 H.264** (`libx264`, `yuv420p`, `+faststart`), **MP4 H.265 / HEVC** (`libx265`, Apple-compatible `hvc1` tag), **ProRes 422 / 422 HQ / 4444**, and **WebM VP9** — with adjustable CRF quality, resolution scaling, audio mode, and custom FFmpeg flags.
+- **Image Sequence → Video (FFmpeg)**: Auto-detects numbered image sequences (`shot010_%04d.exr`, start frame, padding) in any folder, supports standard frame rates (`23.976`–`60` fps), and includes an optional EXR sRGB gamma toggle.
+- **Image → Image (Built-In Rust Engine)**: Batch-converts between PNG, JPEG, WebP, TIFF, BMP, TGA (plus OpenEXR/GIF inputs) with quality control and Lanczos3 resizing — works out of the box with no external binaries required.
+- **Drag & Drop + Queue Controls**: Drop videos, images, or sequence folders straight onto the panel, monitor live output logs, retry failed jobs, or cancel mid-batch.
+
+## Architecture (AI-Maintainable Layout)
+
+```text
+TD_Tool/
+├── Cargo.toml                         # Cargo workspace (edition 2024)
+└── crates/
+    ├── td-core/                       # Pure Rust business logic (no GUI deps, fast unit tests)
+    │   └── src/
+    │       ├── config.rs              # OS-standard JSON settings persistence
+    │       ├── project_builder.rs     # Folder tree templates, sorting, validation, legacy XML
+    │       ├── sync.rs                # Pure-Rust sync engine + external rsync runner
+    │       ├── renamer.rs             # Natural sort, dry-run planning, two-phase rename & undo
+    │       └── render_queue.rs        # Blender/CLI argv builder, auto-detection, queue runner
+    └── td-app/                        # GPUI + gpui-kit desktop application
+        └── src/
+            ├── main.rs                # App startup, window bounds, theme init
+            ├── app.rs                 # Sidebar shell, tab routing, Dark/Light theme toggle
+            ├── ui_helpers.rs          # Reusable studio cards, badges, banners, log console
+            └── panels/
+                ├── project_builder.rs # Panel 1 UI
+                ├── sync_panel.rs      # Panel 2 UI
+                ├── renamer_panel.rs   # Panel 3 UI
+                └── render_queue.rs    # Panel 4 UI
+```
+
+## Building & Running
+
+Requires [Rust](https://rustup.rs) (stable toolchain).
+
+```bash
+# Run core unit tests
+cargo test -p td-core
+
+# Run the desktop application (debug)
+cargo run -p td-tool
+
+# Build an optimized release binary
+cargo build --release -p td-tool
+
+# Package a macOS .app bundle (no Terminal window on launch)
+./scripts/bundle-macos.sh
+open dist/TD-Tool.app
+```
+
+### Packaging (No Terminal Window)
+- **macOS**: Run `./scripts/bundle-macos.sh` to build `dist/TD-Tool.app` (complete with `Info.plist`, Retina support, custom `.icns` icon, and ad-hoc code signature). Drag `dist/TD-Tool.app` into `/Applications` to launch from Finder or Spotlight.
+- **Windows**: `crates/td-app/src/main.rs` enables `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`, so `cargo build --release -p td-tool` produces a pure GUI `.exe` with no console window.
+- **Linux**: Install `assets/td-tool.desktop` into `~/.local/share/applications/` (with `Exec=` pointing to your release binary).
+
+### Platform Notes
+- **macOS**: Uses Metal via GPUI. `.app` bundles picked in Render Queue automatically resolve to their inner `Contents/MacOS/` binary.
+- **Windows**: Uses DirectX / wgpu via GPUI. Built-in Folder Sync works natively with no WSL or external tools.
+- **Linux**: Uses Vulkan / wgpu (Wayland or X11) via GPUI.
+- **Settings file**: Saved automatically to your OS config directory (`~/Library/Application Support/com.renderwalk.TD-Tool/config.json` on macOS, `%APPDATA%\renderwalk\TD-Tool\config\config.json` on Windows, `~/.config/td-tool/config.json` on Linux).

@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/td-core",
+    "crates/td-app",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+authors = ["W. Scott Meador"]
+license = "MIT"
+

@@ -1,0 +1,12 @@
+[package]
+name = "td-tool"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Technical Director's Tool — Cross-platform GPUI desktop application"
+
+[dependencies]
+td-core = { path = "../td-core" }
+gpui-kit = "0.13.0"
+chrono = "0.4"

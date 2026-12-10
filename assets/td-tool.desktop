@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Technical Director's Tool
+Comment=Project Builder, Folder Sync, Sequence Renamer, and Render Queue
+Exec=td-tool
+Icon=td-tool
+Type=Application
+Terminal=false
+Categories=Graphics;3DGraphics;Utility;
