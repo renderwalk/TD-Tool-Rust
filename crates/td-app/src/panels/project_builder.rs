@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use td_core::config::{AppConfig, save_config};
-use td_core::project_builder::{ProjectTemplate, parse_legacy_xml};
+use td_core::project_builder::ProjectTemplate;
 
 use crate::ui_helpers::{
     BadgeKind, feedback_banner, field_label, panel_header, section_card, section_title,
@@ -125,49 +125,6 @@ impl ProjectBuilderPanel {
                     this.target_dir = Some(dir);
                     this.feedback = None;
                     this.persist_templates();
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn import_legacy_xml(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Import Legacy user_paths.xml".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let res = std::fs::read_to_string(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|txt| parse_legacy_xml(&txt).map_err(|e| e.to_string()));
-                let _ = this.update(cx, |this, cx| {
-                    match res {
-                        Ok(folders) => {
-                            let name = path
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "Imported XML".into());
-                            this.templates.push(ProjectTemplate {
-                                name: format!("Imported: {name}"),
-                                description: format!("Imported from {}", path.display()),
-                                folders,
-                            });
-                            this.selected_template = this.templates.len() - 1;
-                            this.selected_path.clear();
-                            this.persist_templates();
-                            this.feedback =
-                                Some(("Imported legacy XML template successfully.".into(), false));
-                        }
-                        Err(e) => {
-                            this.feedback = Some((format!("XML import failed: {e}"), true));
-                        }
-                    }
                     cx.notify();
                 });
             }
@@ -363,7 +320,7 @@ impl Render for ProjectBuilderPanel {
             .p_5()
             .child(panel_header(
                 "Project Builder",
-                "Scaffold standardized directory trees from reusable templates or legacy XML.",
+                "Scaffold standardized directory trees from reusable project templates.",
                 cx,
             ))
             // Template selector & actions bar
@@ -381,16 +338,6 @@ impl Render for ProjectBuilderPanel {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(
-                                        Button::new("import-xml")
-                                            .label("Import XML")
-                                            .icon(IconName::CodeXml)
-                                            .outline()
-                                            .small()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.import_legacy_xml(cx);
-                                            })),
-                                    )
                                     .child(
                                         Button::new("save-defaults")
                                             .label("Save Defaults")
@@ -788,7 +735,7 @@ impl Render for ProjectBuilderPanel {
                                             .child("1. Select or customize a folder template on the left.")
                                             .child("2. Click 'Choose Location' to pick your base directory (and optionally enter a new project subfolder name).")
                                             .child("3. Review which directories are new vs existing, then click 'Create Folders'.")
-                                            .child("Tip: Click 'Save Defaults' to persist your templates across launches, or 'Import XML' to load an old user_paths.xml.")
+                                            .child("Tip: Click 'Save Defaults' to persist your templates across launches.")
                                             .into_any_element()
                                     }),
                             )

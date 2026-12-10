@@ -20,8 +20,6 @@ pub enum ProjectBuilderError {
     CannotRemoveRoot,
     #[error("Target project directory is not set")]
     NoTargetDirectory,
-    #[error("XML parse error: {0}")]
-    XmlParse(String),
     #[error("Filesystem error: {0}")]
     Io(String),
 }
@@ -353,74 +351,6 @@ impl ProjectTemplate {
     }
 }
 
-/// Import the original TD-Tool `user_paths.xml` format:
-/// `<Project_Builder><node>Blender</node><node>Assets<node>Textures</node></node></Project_Builder>`
-pub fn parse_legacy_xml(xml: &str) -> Result<Vec<FolderNode>, ProjectBuilderError> {
-    let mut stack: Vec<FolderNode> = Vec::new();
-    let mut roots: Vec<FolderNode> = Vec::new();
-    let mut rest = xml.trim();
-
-    while !rest.is_empty() {
-        if let Some(tag_start) = rest.find('<') {
-            let text_before = rest[..tag_start].trim();
-            if !text_before.is_empty()
-                && let Some(top) = stack.last_mut()
-                && top.name.is_empty()
-            {
-                top.name = text_before.to_string();
-            }
-            rest = &rest[tag_start + 1..];
-            let Some(tag_end) = rest.find('>') else {
-                return Err(ProjectBuilderError::XmlParse("Unclosed XML tag".into()));
-            };
-            let tag = rest[..tag_end].trim();
-            rest = &rest[tag_end + 1..];
-
-            if tag.starts_with('?') || tag.starts_with('!') {
-                continue;
-            }
-            if let Some(closing) = tag.strip_prefix('/') {
-                if closing.trim() == "node" {
-                    let finished = stack
-                        .pop()
-                        .ok_or_else(|| ProjectBuilderError::XmlParse("Unexpected </node>".into()))?;
-                    if !finished.name.is_empty() {
-                        if let Some(parent) = stack.last_mut() {
-                            parent.children.push(finished);
-                        } else {
-                            roots.push(finished);
-                        }
-                    }
-                }
-            } else if tag == "node" || tag.starts_with("node ") {
-                stack.push(FolderNode::new(""));
-            }
-        } else {
-            break;
-        }
-    }
-
-    if !stack.is_empty() {
-        return Err(ProjectBuilderError::XmlParse("Unclosed <node> element".into()));
-    }
-    Ok(roots)
-}
-
-pub fn to_legacy_xml(nodes: &[FolderNode]) -> String {
-    fn write_nodes(nodes: &[FolderNode], out: &mut String) {
-        for n in nodes {
-            out.push_str("<node>");
-            out.push_str(&n.name);
-            write_nodes(&n.children, out);
-            out.push_str("</node>");
-        }
-    }
-    let mut out = String::from("<Project_Builder>");
-    write_nodes(nodes, &mut out);
-    out.push_str("</Project_Builder>");
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,15 +392,5 @@ mod tests {
         let report2 = tpl.create_folders(dir.path()).unwrap();
         assert!(report2.created.is_empty());
         assert_eq!(report2.already_existed.len(), report1.created.len());
-    }
-
-    #[test]
-    fn legacy_xml_roundtrip() {
-        let orig = "<Project_Builder><node>Blender</node><node>Render</node><node>Assets<node>Textures</node></node></Project_Builder>";
-        let parsed = parse_legacy_xml(orig).unwrap();
-        assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[2].name, "Assets");
-        assert_eq!(parsed[2].children[0].name, "Textures");
-        assert_eq!(to_legacy_xml(&parsed), orig);
     }
 }

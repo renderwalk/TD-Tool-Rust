@@ -10,7 +10,6 @@ Built for macOS, Windows, and Linux as a single native GPU-accelerated binary wi
 - **Multiple Folder Templates**: Ships with **Classic TD-Tool** (`Blender`, `Render`, `Textures`, `SourceImages`, `Reference`, `AE`), **3D / VFX Production**, and **Motion Graphics**, plus custom user templates saved persistently.
 - **Interactive Tree Editor**: Add nested or top-level folders, rename, remove, sort alphabetically (`A–Z`), and catch duplicate/invalid folder names automatically.
 - **Live Creation Preview**: Inspect every relative path with `[NEW]` vs `[EXISTS]` badges before writing to disk.
-- **Legacy XML Import**: Load original `user_paths.xml` files directly into a template.
 
 ### 2. Folder Sync
 - **Built-In Cross-Platform Engine**: Pure Rust directory mirroring that works identically on macOS, Windows, and Linux — no `rsync` installation required. Compares size and modification timestamps, supports dry-run previews, optional `--delete`, timestamp preservation, exclude patterns, live progress, and instant cancellation.
@@ -44,7 +43,7 @@ TD_Tool/
     ├── td-core/                       # Pure Rust business logic (no GUI deps, fast unit tests)
     │   └── src/
     │       ├── config.rs              # OS-standard JSON settings persistence
-    │       ├── project_builder.rs     # Folder tree templates, sorting, validation, legacy XML
+    │       ├── project_builder.rs     # Folder tree templates, sorting, validation
     │       ├── sync.rs                # Pure-Rust sync engine + external rsync runner
     │       ├── renamer.rs             # Natural sort, dry-run planning, two-phase rename & undo
     │       └── render_queue.rs        # Blender/CLI argv builder, auto-detection, queue runner
