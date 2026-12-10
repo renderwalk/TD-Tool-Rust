@@ -7,7 +7,7 @@ Built for macOS, Windows, and Linux as a single native GPU-accelerated binary wi
 ## Features
 
 ### 1. Project Builder
-- **Multiple Folder Templates**: Ships with **Classic TD-Tool** (`Blender`, `Render`, `Textures`, `SourceImages`, `Reference`, `AE`), **3D / VFX Production**, and **Motion Graphics**, plus custom user templates saved persistently.
+- **Multiple Folder Templates**: Ships with **3D Project** (`Blender`, `Render`, `Textures`, `SourceImages`, `Reference`, `CompEdit`), **VFX Project**, and **Motion Graphics**, plus custom user templates saved persistently.
 - **Interactive Tree Editor**: Add nested or top-level folders, rename, remove, sort alphabetically (`A–Z`), and catch duplicate/invalid folder names automatically.
 - **Live Creation Preview**: Inspect every relative path with `[NEW]` vs `[EXISTS]` badges before writing to disk.
 

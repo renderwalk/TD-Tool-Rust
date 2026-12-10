@@ -78,22 +78,22 @@ pub struct CreateReport {
 pub fn default_templates() -> Vec<ProjectTemplate> {
     vec![
         ProjectTemplate {
-            name: "Classic TD-Tool".into(),
-            description: "Original TD-Tool folder structure (Blender, Render, Textures, SourceImages, Reference, AE)".into(),
+            name: "3D Project".into(),
+            description: "Simple 3D project folder structure (Blender, Render, Textures, SourceImages, Reference, CompEdit)".into(),
             folders: vec![
                 FolderNode::new("Blender"),
                 FolderNode::new("Render"),
                 FolderNode::new("Textures"),
                 FolderNode::new("SourceImages"),
                 FolderNode::new("Reference"),
-                FolderNode::new("AE"),
+                FolderNode::new("CompEdit"),
             ],
         },
         ProjectTemplate {
-            name: "3D / VFX Production".into(),
+            name: "VFX Project".into(),
             description: "Structured pipeline template for multi-department 3D and VFX shots".into(),
             folders: vec![
-                FolderNode::new("01_Concept"),
+                FolderNode::new("01_Resources"),
                 FolderNode::with_children(
                     "02_Assets",
                     vec![
@@ -115,7 +115,7 @@ pub fn default_templates() -> Vec<ProjectTemplate> {
         },
         ProjectTemplate {
             name: "Motion Graphics".into(),
-            description: "Organized layout for After Effects, Blender, and editorial workflows".into(),
+            description: "Organized layout for Compositor, Blender, and editorial workflows".into(),
             folders: vec![
                 FolderNode::with_children(
                     "Assets",
@@ -129,9 +129,8 @@ pub fn default_templates() -> Vec<ProjectTemplate> {
                 FolderNode::with_children(
                     "Projects",
                     vec![
-                        FolderNode::new("AE"),
+                        FolderNode::new("Comp"),
                         FolderNode::new("Blender"),
-                        FolderNode::new("C4D"),
                     ],
                 ),
                 FolderNode::new("Renders"),
@@ -380,8 +379,8 @@ mod tests {
         assert_eq!(new_idx, vec![0, 0]);
         tpl.rename_folder(&new_idx, "PythonScripts").unwrap();
         tpl.sort_alphabetically();
-        assert_eq!(tpl.folders[0].name, "AE");
-        assert_eq!(tpl.folders[1].name, "Blender");
+        assert_eq!(tpl.folders[0].name, "Blender");
+        assert_eq!(tpl.folders[1].name, "CompEdit");
 
         let dir = tempdir().unwrap();
         let report1 = tpl.create_folders(dir.path()).unwrap();
