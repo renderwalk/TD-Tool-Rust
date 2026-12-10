@@ -83,6 +83,14 @@ open dist/TD-Tool.app
 - **Windows**: `crates/td-app/src/main.rs` enables `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`, so `cargo build --release -p td-tool` produces a pure GUI `.exe` with no console window.
 - **Linux**: Install `assets/td-tool.desktop` into `~/.local/share/applications/` (with `Exec=` pointing to your release binary).
 
+### Publishing a GitHub Release
+Push a version tag (`v*`) to trigger `.github/workflows/release.yml`, which automatically builds and publishes macOS (`arm64`), Windows (`x86_64`), and Linux (`x86_64`) archives to GitHub Releases:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
 ### Platform Notes
 - **macOS**: Uses Metal via GPUI. `.app` bundles picked in Render Queue automatically resolve to their inner `Contents/MacOS/` binary.
 - **Windows**: Uses DirectX / wgpu via GPUI. Built-in Folder Sync works natively with no WSL or external tools.

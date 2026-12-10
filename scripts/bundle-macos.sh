@@ -13,7 +13,7 @@ ICON_ICNS="$ROOT_DIR/assets/TD-Tool.icns"
 
 echo "==> Building release binary ($BIN_NAME)..."
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p "$BIN_NAME" --offline
+cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p "$BIN_NAME"
 
 # Generate .icns from assets/icon-1024.png if missing or older
 if [[ -f "$ICON_PNG" ]] && command -v sips >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then

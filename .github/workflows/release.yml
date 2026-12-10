@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-latest
+            artifact_name: td-tool-macos-arm64
+          - name: Windows x86_64
+            os: windows-latest
+            artifact_name: td-tool-windows-x86_64
+          - name: Linux x86_64
+            os: ubuntu-latest
+            artifact_name: td-tool-linux-x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libvulkan-dev \
+            libssl-dev
+
+      - name: Determine release version tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run td-core unit tests
+        run: cargo test -p td-core
+
+      - name: Build and package macOS .app bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ./scripts/bundle-macos.sh
+          ditto -c -k --sequesterRsrc --keepParent dist/TD-Tool.app "dist/TD-Tool-${TAG}-macos-arm64.zip"
+
+      - name: Build and package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          cargo build --release -p td-tool
+          $stage = "dist/TD-Tool-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/td-tool.exe "$stage/TD-Tool.exe"
+          Copy-Item README.md "$stage/README.md"
+          Copy-Item LICENSE "$stage/LICENSE"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/TD-Tool-$tag-windows-x86_64.zip" -Force
+
+      - name: Build and package Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          cargo build --release -p td-tool
+          STAGE="dist/TD-Tool-${TAG}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/td-tool "$STAGE/td-tool"
+          cp assets/td-tool.desktop "$STAGE/td-tool.desktop"
+          cp assets/icon-1024.png "$STAGE/td-tool.png"
+          cp README.md LICENSE "$STAGE/"
+          tar -czf "dist/TD-Tool-${TAG}-linux-x86_64.tar.gz" -C dist "TD-Tool-${TAG}-linux-x86_64"
+
+      - name: Upload build archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Determine tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "TD-Tool $TAG" \
+              --generate-notes
+          fi
