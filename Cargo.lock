@@ -6648,7 +6648,7 @@ dependencies = [
 
 [[package]]
 name = "td-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "directories",
@@ -6664,10 +6664,11 @@ dependencies = [
 
 [[package]]
 name = "td-tool"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "gpui-kit",
+ "image",
  "td-core",
 ]
 

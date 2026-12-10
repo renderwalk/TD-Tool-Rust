@@ -10,3 +10,5 @@ description = "Technical Director's Tool — Cross-platform GPUI desktop applica
 td-core = { path = "../td-core" }
 gpui-kit = "0.13.0"
 chrono = "0.4"
+image = { version = "0.25", default-features = false }
+

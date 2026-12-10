@@ -34,6 +34,11 @@ Built for macOS, Windows, and Linux as a single native GPU-accelerated binary wi
 - **Image → Image (Built-In Rust Engine)**: Batch-converts between PNG, JPEG, WebP, TIFF, BMP, TGA (plus OpenEXR/GIF inputs) with quality control and Lanczos3 resizing — works out of the box with no external binaries required.
 - **Drag & Drop + Queue Controls**: Drop videos, images, or sequence folders straight onto the panel, monitor live output logs, retry failed jobs, or cancel mid-batch.
 
+### 6. Media Viewer
+- **Video & Image Sequence Playback**: Plays QuickTime ProRes (`.mov`), MP4, MKV, AVI, WebM, and MXF videos via streaming FFmpeg BGRA decode, plus PNG/EXR/JPEG/TIFF/WebP/TGA image sequences natively in pure Rust.
+- **Explicit Framerate Control**: Change sequence or playback framerate live via presets (`12`, `23.976`, `24`, `25`, `29.97`, `30`, `48`, `60`) or any custom FPS value.
+- **Transport Deck & Scrubber**: Play/Pause (`Space`), Rewind to Start (`Home`), Fast Forward to End (`End`), Frame Backward/Forward (`Left`/`Right`), Loop toggle, click-and-drag timeline scrubber, SMPTE timecode HUD, and preview scale selector (`720p Fast`, `1080p`, `Full Res`).
+
 ## Architecture (AI-Maintainable Layout)
 
 ```text

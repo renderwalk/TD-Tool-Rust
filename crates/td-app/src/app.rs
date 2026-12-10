@@ -14,6 +14,7 @@ use crate::panels::renamer_panel::RenamerPanel;
 use crate::panels::render_queue::RenderQueuePanel;
 use crate::panels::sync_panel::SyncPanel;
 use crate::panels::transcoder_panel::TranscoderPanel;
+use crate::panels::viewer_panel::ViewerPanel;
 use crate::themes::apply_app_theme;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon-ui.png");
@@ -25,6 +26,7 @@ enum ActiveTab {
     SequenceRenamer,
     RenderQueue,
     Transcoder,
+    Viewer,
 }
 
 pub struct TdToolApp {
@@ -37,6 +39,7 @@ pub struct TdToolApp {
     renamer_panel: Entity<RenamerPanel>,
     render_queue: Entity<RenderQueuePanel>,
     transcoder_panel: Entity<TranscoderPanel>,
+    viewer_panel: Entity<ViewerPanel>,
 }
 
 impl TdToolApp {
@@ -51,6 +54,7 @@ impl TdToolApp {
         let renamer_panel = cx.new(|cx| RenamerPanel::new(window, cx));
         let render_queue = cx.new(|cx| RenderQueuePanel::new(shared_cfg.clone(), window, cx));
         let transcoder_panel = cx.new(|cx| TranscoderPanel::new(shared_cfg.clone(), window, cx));
+        let viewer_panel = cx.new(|cx| ViewerPanel::new(shared_cfg.clone(), window, cx));
 
         Self {
             config: shared_cfg,
@@ -62,6 +66,7 @@ impl TdToolApp {
             renamer_panel,
             render_queue,
             transcoder_panel,
+            viewer_panel,
         }
     }
 
@@ -164,6 +169,7 @@ impl Render for TdToolApp {
         let sync_busy = self.sync_panel.read(cx).is_running;
         let rq_busy = self.render_queue.read(cx).is_running;
         let tc_busy = self.transcoder_panel.read(cx).is_running;
+        let vw_busy = self.viewer_panel.read(cx).is_playing;
 
         let active_panel = match self.active_tab {
             ActiveTab::ProjectBuilder => self.project_builder.clone().into_any_element(),
@@ -171,6 +177,7 @@ impl Render for TdToolApp {
             ActiveTab::SequenceRenamer => self.renamer_panel.clone().into_any_element(),
             ActiveTab::RenderQueue => self.render_queue.clone().into_any_element(),
             ActiveTab::Transcoder => self.transcoder_panel.clone().into_any_element(),
+            ActiveTab::Viewer => self.viewer_panel.clone().into_any_element(),
         };
 
         div()
@@ -277,6 +284,15 @@ impl Render for TdToolApp {
                                         "Video, seq & images",
                                         IconName::Film,
                                         tc_busy,
+                                        cx,
+                                    ))
+                                    .child(self.nav_item(
+                                        "nav-viewer",
+                                        ActiveTab::Viewer,
+                                        "Media Viewer",
+                                        "Playback & frame step",
+                                        IconName::MonitorPlay,
+                                        vw_busy,
                                         cx,
                                     )),
                             ),

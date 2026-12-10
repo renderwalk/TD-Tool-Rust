@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="TD-Tool"
 BUNDLE_ID="com.renderwalk.td-tool"
-VERSION="0.2.0"
+VERSION="0.3.0"
 BIN_NAME="td-tool"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME.app"

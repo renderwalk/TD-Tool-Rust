@@ -4,4 +4,6 @@ pub mod renamer;
 pub mod render_queue;
 pub mod sync;
 pub mod transcoder;
+pub mod viewer;
+
 
