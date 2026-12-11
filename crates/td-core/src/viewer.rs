@@ -445,6 +445,54 @@ pub fn probe_video(path: &Path, ffmpeg_hint: Option<&Path>) -> Result<MediaInfo,
     })
 }
 
+/// Parse a `file://` URL (from macOS `application:openURLs:`) or plain filesystem path.
+pub fn parse_open_url_or_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("-psn_") {
+        return None;
+    }
+
+    let decoded = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+        percent_decode_utf8(path_part)
+    } else {
+        trimmed.to_string()
+    };
+
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(decoded))
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Load a video file, image sequence folder, or single frame (expanding to its full sequence).
 pub fn open_media(
     path: &Path,
@@ -927,5 +975,22 @@ mod tests {
             compute_preview_dimensions(3840, 2160, PreviewScale::Fast720p),
             (1280, 720)
         );
+    }
+
+    #[test]
+    fn parses_file_urls_with_percent_encoding_and_plain_paths() {
+        assert_eq!(
+            parse_open_url_or_path("file:///Users/test/My%20Renders/shot%2001.mov"),
+            Some(PathBuf::from("/Users/test/My Renders/shot 01.mov"))
+        );
+        assert_eq!(
+            parse_open_url_or_path("file://localhost/tmp/clip.mp4"),
+            Some(PathBuf::from("/tmp/clip.mp4"))
+        );
+        assert_eq!(
+            parse_open_url_or_path("/Volumes/Drive/clip.mov"),
+            Some(PathBuf::from("/Volumes/Drive/clip.mov"))
+        );
+        assert_eq!(parse_open_url_or_path("-psn_0_12345"), None);
     }
 }

@@ -23,10 +23,10 @@ Built for macOS, Windows, and Linux as a single native GPU-accelerated binary wi
 - **Drag & Drop**: Drop any folder (or file inside a folder) directly onto the panel.
 
 ### 4. Render Queue
-- **Blender & Generic CLI Support**: Auto-detects installed Blender executables across macOS (`.app` bundles), Windows, and Linux, and persists your chosen renderer path.
-- **Flexible Render Modes**: Animation (`-a`), Single Frame (`-f N`), or Frame Range (`-s START -e END -j STEP -a`), plus Render Engine override (`Cycles`, `EEVEE Next`, `Workbench`), Output Folder + Filename pattern, and custom CLI flags.
-- **Drag & Drop + Queue Controls**: Drop `.blend` files onto the panel to queue them immediately, reorder pending jobs, retry failed jobs, and stop an active render cleanly.
-- **Live Renderer Console**: Streams stdout and stderr live while jobs execute sequentially in the background.
+- **Renderer-Agnostic CLI Batching**: Built-in profiles and auto-detection for **Blender**, **Autodesk Maya (`Render`)**, **Houdini (`husk`)**, **Cinema 4D (`Commandline`)**, **Arnold (`kick`)**, **After Effects (`aerender`)**, **Nuke (`-x`)**, and **Custom CLI** (with `{scene}`, `{output}`, `{output_dir}`, `{start}`, `{end}`, `{step}`, and `{frame}` placeholders). Remembers each renderer's executable path independently.
+- **Saved Custom Flag Presets**: Save, update, apply, and delete named custom flag combinations (including optional engine & output pattern) per renderer, persisted automatically in settings.
+- **Flexible Frame & Engine Controls**: Scene Range, Single Frame, or Frame Range (start/end/step), plus renderer-specific engine selection (e.g. Cycles/EEVEE, Maya Arnold/SW/V-Ray/RenderMan/Redshift, Houdini Karma CPU/XPU/Storm).
+- **Drag & Drop + Mixed-Renderer Queue**: Mix jobs from different renderers in one queue, reorder pending jobs, retry failed jobs, stop an active render cleanly, and monitor live stdout/stderr output.
 
 ### 5. Batch Transcoder
 - **Video → Video (FFmpeg)**: One-click presets tailored for TD workflows — QuickTime ProRes → **MP4 H.264** (`libx264`, `yuv420p`, `+faststart`), **MP4 H.265 / HEVC** (`libx265`, Apple-compatible `hvc1` tag), **ProRes 422 / 422 HQ / 4444**, and **WebM VP9** — with adjustable CRF quality, resolution scaling, audio mode, and custom FFmpeg flags.

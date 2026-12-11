@@ -192,7 +192,7 @@ impl ViewerPanel {
         count
     }
 
-    fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_playback();
         self.clear_cache();
         self.current_frame = 0;

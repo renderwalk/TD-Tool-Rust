@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -5,7 +6,6 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -14,8 +14,8 @@ use gpui_kit::*;
 
 use td_core::config::{AppConfig, save_config};
 use td_core::render_queue::{
-    JobStatus, RenderEngine, RenderEvent, RenderJob, RenderMode, detect_blender_executables,
-    format_command_preview, resolve_executable_path, run_render_queue,
+    FlagPreset, JobStatus, RenderEvent, RenderJob, RenderMode, RendererKind,
+    detect_renderer_executable, format_command_preview, resolve_executable_path, run_render_queue,
 };
 
 use crate::ui_helpers::{
@@ -32,14 +32,19 @@ enum ModeKind {
 
 pub struct RenderQueuePanel {
     config: Arc<Mutex<AppConfig>>,
-    detected_blenders: Vec<PathBuf>,
+    renderer: RendererKind,
+    renderer_executables: HashMap<RendererKind, PathBuf>,
+    flag_presets: Vec<FlagPreset>,
+    selected_preset_name: Option<String>,
+
     exec_input: Entity<InputState>,
     project_file: Option<PathBuf>,
     output_dir: Option<PathBuf>,
     output_pattern_input: Entity<InputState>,
     extra_args_input: Entity<InputState>,
-    is_blender: bool,
-    engine: RenderEngine,
+    preset_name_input: Entity<InputState>,
+
+    engine: String,
     mode_kind: ModeKind,
     single_frame_input: Entity<InputState>,
     start_frame_input: Entity<InputState>,
@@ -61,33 +66,42 @@ impl RenderQueuePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let detected_blenders = detect_blender_executables();
-        let (saved_exec, saved_out) = {
+        let (renderer, mut renderer_executables, flag_presets, saved_out) = {
             let guard = config.lock().unwrap();
             (
-                guard
-                    .renderer_executable
-                    .clone()
-                    .or_else(|| detected_blenders.first().cloned()),
+                guard.selected_renderer,
+                guard.renderer_executables.clone(),
+                guard.render_flag_presets.clone(),
                 guard.last_render_output_dir.clone(),
             )
         };
 
-        let exec_default = saved_exec
+        // Ensure auto-detected binary populates if user hasn't set one for the initial renderer
+        if !renderer_executables.contains_key(&renderer)
+            && let Some(detected) = detect_renderer_executable(renderer)
+        {
+            renderer_executables.insert(renderer, detected);
+        }
+
+        let exec_default = renderer_executables
+            .get(&renderer)
             .map(|p| p.display().to_string())
             .unwrap_or_default();
 
         let exec_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Path to Blender or renderer executable...")
+                .placeholder("Path to CLI renderer executable...")
                 .default_value(exec_default)
         });
         let output_pattern_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Optional filename (e.g. render_####)")
+            InputState::new(window, cx).placeholder("Optional output name (e.g. render_####)")
         });
         let extra_args_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional extra flags (e.g. -F EXR -t 0 -- --samples 128)")
+                .placeholder("CLI flags (Custom mode supports {scene}, {output}, {start}, {end}, {step}, {frame})")
+        });
+        let preset_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Flag preset name...")
         });
         let single_frame_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -112,9 +126,25 @@ impl RenderQueuePanel {
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&exec_input, |this, _, _: &InputEvent, cx| {
-            this.persist_settings(cx);
+            let val = this.exec_input.read(cx).value().trim().to_string();
+            if val.is_empty() {
+                this.renderer_executables.remove(&this.renderer);
+            } else {
+                this.renderer_executables
+                    .insert(this.renderer, PathBuf::from(val));
+            }
+            this.persist_settings();
             cx.notify();
         }));
+        subs.push(cx.subscribe_in(
+            &preset_name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_flag_preset(window, cx);
+                }
+            },
+        ));
         for inp in [
             &output_pattern_input,
             &extra_args_input,
@@ -130,14 +160,17 @@ impl RenderQueuePanel {
 
         Self {
             config,
-            detected_blenders,
+            renderer,
+            renderer_executables,
+            flag_presets,
+            selected_preset_name: None,
             exec_input,
             project_file: None,
             output_dir: saved_out,
             output_pattern_input,
             extra_args_input,
-            is_blender: true,
-            engine: RenderEngine::SceneDefault,
+            preset_name_input,
+            engine: String::new(),
             mode_kind: ModeKind::Animation,
             single_frame_input,
             start_frame_input,
@@ -153,17 +186,111 @@ impl RenderQueuePanel {
         }
     }
 
-    fn persist_settings(&self, cx: &App) {
+    fn persist_settings(&self) {
         if let Ok(mut cfg) = self.config.lock() {
-            let exe = self.exec_input.read(cx).value().trim().to_string();
-            cfg.renderer_executable = if exe.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(exe))
-            };
+            cfg.selected_renderer = self.renderer;
+            cfg.renderer_executables = self.renderer_executables.clone();
+            cfg.renderer_executable = self
+                .renderer_executables
+                .get(&RendererKind::Blender)
+                .cloned();
+            cfg.render_flag_presets = self.flag_presets.clone();
             cfg.last_render_output_dir = self.output_dir.clone();
             let _ = save_config(&cfg);
         }
+    }
+
+    fn switch_renderer(&mut self, kind: RendererKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renderer == kind {
+            return;
+        }
+        self.renderer = kind;
+        self.engine.clear();
+        self.selected_preset_name = None;
+
+        let path_str = self
+            .renderer_executables
+            .get(&kind)
+            .cloned()
+            .or_else(|| {
+                let d = detect_renderer_executable(kind)?;
+                self.renderer_executables.insert(kind, d.clone());
+                Some(d)
+            })
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+
+        self.exec_input
+            .update(cx, |st, cx| st.set_value(path_str, window, cx));
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn apply_flag_preset(&mut self, preset: &FlagPreset, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_preset_name = Some(preset.name.clone());
+        self.engine = preset.engine.clone();
+        let flags = preset.flags.clone();
+        let pattern = preset.output_pattern.clone();
+        let name = preset.name.clone();
+        self.extra_args_input
+            .update(cx, |st, cx| st.set_value(flags, window, cx));
+        if !pattern.is_empty() {
+            self.output_pattern_input
+                .update(cx, |st, cx| st.set_value(pattern, window, cx));
+        }
+        self.preset_name_input
+            .update(cx, |st, cx| st.set_value(name.clone(), window, cx));
+        self.feedback = Some((format!("Applied flag preset '{name}'."), false));
+        cx.notify();
+    }
+
+    fn save_flag_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.preset_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.feedback = Some(("Enter a name for the flag preset first.".into(), true));
+            cx.notify();
+            return;
+        }
+        let flags = self.extra_args_input.read(cx).value().trim().to_string();
+        let pattern = self.output_pattern_input.read(cx).value().trim().to_string();
+        let preset = FlagPreset {
+            name: name.clone(),
+            renderer: self.renderer,
+            flags,
+            engine: self.engine.clone(),
+            output_pattern: pattern,
+        };
+
+        if let Some(existing) = self
+            .flag_presets
+            .iter_mut()
+            .find(|p| p.renderer == self.renderer && p.name.eq_ignore_ascii_case(&name))
+        {
+            *existing = preset;
+            self.feedback = Some((format!("Updated flag preset '{name}'."), false));
+        } else {
+            self.flag_presets.push(preset);
+            self.feedback = Some((format!("Saved flag preset '{name}'."), false));
+        }
+        self.selected_preset_name = Some(name);
+        self.preset_name_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn delete_selected_preset(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.selected_preset_name.take() else {
+            return;
+        };
+        let before = self.flag_presets.len();
+        self.flag_presets
+            .retain(|p| !(p.renderer == self.renderer && p.name == name));
+        if self.flag_presets.len() < before {
+            self.persist_settings();
+            self.feedback = Some((format!("Deleted flag preset '{name}'."), false));
+        }
+        cx.notify();
     }
 
     fn current_render_mode(&self, cx: &App) -> RenderMode {
@@ -211,15 +338,15 @@ impl RenderQueuePanel {
         let exe_str = self.exec_input.read(cx).value().trim().to_string();
         RenderJob {
             id: 0,
+            renderer: self.renderer,
             project_file: project_override
                 .or_else(|| self.project_file.clone())
                 .unwrap_or_default(),
             executable: resolve_executable_path(&PathBuf::from(exe_str)),
-            is_blender: self.is_blender,
             render_mode: self.current_render_mode(cx),
             output_dir: self.output_dir.clone(),
             output_pattern: self.output_pattern_input.read(cx).value().to_string(),
-            engine: self.engine,
+            engine: self.engine.clone(),
             extra_args: self.extra_args_input.read(cx).value().to_string(),
             status: JobStatus::Pending,
             elapsed_secs: None,
@@ -227,11 +354,12 @@ impl RenderQueuePanel {
     }
 
     fn pick_executable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = format!("Choose {} Executable", self.renderer.label());
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: true, // macOS .app bundles appear as directories
             multiple: false,
-            prompt: Some("Choose Renderer Executable (or Blender.app)".into()),
+            prompt: Some(prompt.into()),
         });
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -242,10 +370,11 @@ impl RenderQueuePanel {
                 let resolved_str = resolved.display().to_string();
                 let _ = cx.update_window(window_handle, |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
+                        this.renderer_executables.insert(this.renderer, resolved);
                         this.exec_input.update(cx, |state, cx| {
                             state.set_value(resolved_str, window, cx)
                         });
-                        this.persist_settings(cx);
+                        this.persist_settings();
                         this.feedback = None;
                         cx.notify();
                     });
@@ -256,11 +385,12 @@ impl RenderQueuePanel {
     }
 
     fn pick_project_files(&mut self, cx: &mut Context<Self>) {
+        let prompt = format!("Choose {} File(s)", self.renderer.scene_hint());
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Choose Project File(s) (.blend, etc.)".into()),
+            prompt: Some(prompt.into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -270,7 +400,6 @@ impl RenderQueuePanel {
                     if paths.len() == 1 {
                         this.project_file = Some(paths[0].clone());
                     } else {
-                        // Multiple files selected: queue them directly!
                         let mut added = 0usize;
                         for path in paths {
                             let mut job = this.draft_job(Some(path), cx);
@@ -286,8 +415,7 @@ impl RenderQueuePanel {
                                 Some((format!("Added {added} job(s) to render queue."), false));
                         } else {
                             this.feedback = Some((
-                                "Set the renderer executable before queuing multiple files."
-                                    .into(),
+                                "Set the renderer executable before queuing multiple files.".into(),
                                 true,
                             ));
                         }
@@ -312,7 +440,7 @@ impl RenderQueuePanel {
             {
                 let _ = this.update(cx, |this, cx| {
                     this.output_dir = Some(dir);
-                    this.persist_settings(cx);
+                    this.persist_settings();
                     cx.notify();
                 });
             }
@@ -328,7 +456,10 @@ impl RenderQueuePanel {
             return;
         }
         if job.project_file.as_os_str().is_empty() {
-            self.feedback = Some(("Choose a project file first (or drop files here).".into(), true));
+            self.feedback = Some((
+                "Choose a scene/project file first (or drop files here).".into(),
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -355,7 +486,7 @@ impl RenderQueuePanel {
                     return;
                 }
                 job.id = self.next_job_id;
-                this_inc(&mut self.next_job_id);
+                self.next_job_id += 1;
                 self.jobs.push(job);
                 added += 1;
             }
@@ -488,19 +619,23 @@ impl RenderQueuePanel {
     }
 }
 
-fn this_inc(v: &mut u64) {
-    *v += 1;
-}
-
 impl Render for RenderQueuePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let preview = format_command_preview(&self.draft_job(None, cx));
         let pending_count = self
             .jobs
             .iter()
             .filter(|j| j.status == JobStatus::Pending)
             .count();
+        let detected_for_current = detect_renderer_executable(self.renderer);
+        let engine_opts = self.renderer.engine_options();
+        let current_presets: Vec<FlagPreset> = self
+            .flag_presets
+            .iter()
+            .filter(|p| p.renderer == self.renderer)
+            .cloned()
+            .collect();
 
         div()
             .id("render-queue-root")
@@ -514,13 +649,36 @@ impl Render for RenderQueuePanel {
             }))
             .child(panel_header(
                 "Render Queue",
-                "Queue local Blender or CLI render jobs with frame ranges, custom flags, drag-and-drop, and live logs.",
+                "Renderer-agnostic CLI batch queue with presets for Blender, Maya, Houdini, C4D, Arnold, AE, Nuke, and Custom CLIs.",
                 cx,
             ))
             // Job Composer Card
             .child(
                 section_card(cx)
-                    // Renderer Executable Row
+                    .gap_2()
+                    // Renderer Profile Selector Row
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(field_label("Renderer:", cx))
+                            .children(RendererKind::ALL.into_iter().enumerate().map(|(i, kind)| {
+                                let b = Button::new(("rq-kind", i))
+                                    .label(kind.label())
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.switch_renderer(kind, window, cx);
+                                    }));
+                                if self.renderer == kind {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                }
+                            })),
+                    )
+                    // Executable Row
                     .child(
                         div()
                             .flex()
@@ -528,7 +686,7 @@ impl Render for RenderQueuePanel {
                             .gap_2()
                             .child(
                                 Button::new("rq-exec")
-                                    .label("Renderer")
+                                    .label("Executable")
                                     .icon(IconName::Terminal)
                                     .outline()
                                     .small()
@@ -537,33 +695,35 @@ impl Render for RenderQueuePanel {
                                     })),
                             )
                             .child(div().flex_1().child(Input::new(&self.exec_input).small()))
-                            .when(!self.detected_blenders.is_empty(), |el| {
-                                let first = self.detected_blenders[0].clone();
+                            .when_some(detected_for_current, |el, detected| {
+                                let label = format!("Auto-Detect {}", self.renderer.short_label());
                                 el.child(
                                     Button::new("rq-autodetect")
-                                        .label("Use Detected Blender")
+                                        .label(label)
                                         .ghost()
                                         .small()
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            let s = first.display().to_string();
+                                            let s = detected.display().to_string();
+                                            this.renderer_executables
+                                                .insert(this.renderer, detected.clone());
                                             this.exec_input.update(cx, |st, cx| {
                                                 st.set_value(s, window, cx)
                                             });
-                                            this.persist_settings(cx);
+                                            this.persist_settings();
                                             cx.notify();
                                         })),
                                 )
                             }),
                     )
-                    // Project file + Output folder row
+                    // Project file + Output folder + Output pattern row
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
                             .child(
                                 Button::new("rq-proj")
-                                    .label("Project File(s)")
+                                    .label("Scene File(s)")
                                     .icon(IconName::Clapperboard)
                                     .outline()
                                     .small()
@@ -587,8 +747,10 @@ impl Render for RenderQueuePanel {
                                             .as_ref()
                                             .map(|p| p.display().to_string())
                                             .unwrap_or_else(|| {
-                                                "Select .blend / project file (or drop files anywhere here)"
-                                                    .into()
+                                                format!(
+                                                    "Select {} (or drop files here)",
+                                                    self.renderer.scene_hint()
+                                                )
                                             }),
                                     ),
                             )
@@ -604,7 +766,7 @@ impl Render for RenderQueuePanel {
                             )
                             .child(
                                 div()
-                                    .w(px(190.))
+                                    .w(px(170.))
                                     .text_xs()
                                     .font_family(theme.mono_font_family.clone())
                                     .text_color(if self.output_dir.is_some() {
@@ -629,13 +791,18 @@ impl Render for RenderQueuePanel {
                                         .xsmall()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.output_dir = None;
-                                            this.persist_settings(cx);
+                                            this.persist_settings();
                                             cx.notify();
                                         })),
                                 )
-                            }),
+                            })
+                            .child(
+                                div()
+                                    .w(px(190.))
+                                    .child(Input::new(&self.output_pattern_input).small()),
+                            ),
                     )
-                    // Blender options row
+                    // Frame Range + Dynamic Engine Selector row
                     .child(
                         div()
                             .flex()
@@ -643,143 +810,126 @@ impl Render for RenderQueuePanel {
                             .items_center()
                             .gap_3()
                             .child(
-                                Checkbox::new("rq-is-blender")
-                                    .label("Blender CLI (-b)")
-                                    .checked(self.is_blender)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.is_blender = *checked;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(field_label("Frames:", cx))
+                                    .child({
+                                        let b = Button::new("rm-anim")
+                                            .label("Scene Range")
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.mode_kind = ModeKind::Animation;
+                                                cx.notify();
+                                            }));
+                                        if self.mode_kind == ModeKind::Animation {
+                                            b.primary()
+                                        } else {
+                                            b.outline()
+                                        }
+                                    })
+                                    .child({
+                                        let b = Button::new("rm-single")
+                                            .label("Single Frame")
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.mode_kind = ModeKind::SingleFrame;
+                                                cx.notify();
+                                            }));
+                                        if self.mode_kind == ModeKind::SingleFrame {
+                                            b.primary()
+                                        } else {
+                                            b.outline()
+                                        }
+                                    })
+                                    .child({
+                                        let b = Button::new("rm-range")
+                                            .label("Frame Range")
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.mode_kind = ModeKind::FrameRange;
+                                                cx.notify();
+                                            }));
+                                        if self.mode_kind == ModeKind::FrameRange {
+                                            b.primary()
+                                        } else {
+                                            b.outline()
+                                        }
+                                    }),
                             )
-                            .when(self.is_blender, |el| {
+                            .when(self.mode_kind == ModeKind::SingleFrame, |el| {
                                 el.child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .child(field_label("Mode:", cx))
-                                        .child({
-                                            let b = Button::new("rm-anim")
-                                                .label("Animation")
-                                                .xsmall()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.mode_kind = ModeKind::Animation;
-                                                    cx.notify();
-                                                }));
-                                            if self.mode_kind == ModeKind::Animation {
-                                                b.primary()
-                                            } else {
-                                                b.outline()
-                                            }
-                                        })
-                                        .child({
-                                            let b = Button::new("rm-single")
-                                                .label("Single Frame")
-                                                .xsmall()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.mode_kind = ModeKind::SingleFrame;
-                                                    cx.notify();
-                                                }));
-                                            if self.mode_kind == ModeKind::SingleFrame {
-                                                b.primary()
-                                            } else {
-                                                b.outline()
-                                            }
-                                        })
-                                        .child({
-                                            let b = Button::new("rm-range")
-                                                .label("Frame Range")
-                                                .xsmall()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.mode_kind = ModeKind::FrameRange;
-                                                    cx.notify();
-                                                }));
-                                            if self.mode_kind == ModeKind::FrameRange {
-                                                b.primary()
-                                            } else {
-                                                b.outline()
-                                            }
-                                        }),
+                                        .child(field_label("Frame:", cx))
+                                        .child(
+                                            div()
+                                                .w(px(64.))
+                                                .child(Input::new(&self.single_frame_input).small()),
+                                        ),
                                 )
-                                .when(self.mode_kind == ModeKind::SingleFrame, |el| {
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(field_label("Frame:", cx))
-                                            .child(
-                                                div()
-                                                    .w(px(64.))
-                                                    .child(Input::new(&self.single_frame_input).small()),
-                                            ),
-                                    )
-                                })
-                                .when(self.mode_kind == ModeKind::FrameRange, |el| {
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(field_label("Start:", cx))
-                                            .child(
-                                                div()
-                                                    .w(px(60.))
-                                                    .child(Input::new(&self.start_frame_input).small()),
-                                            )
-                                            .child(field_label("End:", cx))
-                                            .child(
-                                                div()
-                                                    .w(px(60.))
-                                                    .child(Input::new(&self.end_frame_input).small()),
-                                            )
-                                            .child(field_label("Step:", cx))
-                                            .child(
-                                                div()
-                                                    .w(px(50.))
-                                                    .child(Input::new(&self.step_frame_input).small()),
-                                            ),
-                                    )
-                                })
-                                .child(
+                            })
+                            .when(self.mode_kind == ModeKind::FrameRange, |el| {
+                                el.child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap_1()
+                                        .child(field_label("Start:", cx))
+                                        .child(
+                                            div()
+                                                .w(px(58.))
+                                                .child(Input::new(&self.start_frame_input).small()),
+                                        )
+                                        .child(field_label("End:", cx))
+                                        .child(
+                                            div()
+                                                .w(px(58.))
+                                                .child(Input::new(&self.end_frame_input).small()),
+                                        )
+                                        .child(field_label("Step:", cx))
+                                        .child(
+                                            div()
+                                                .w(px(48.))
+                                                .child(Input::new(&self.step_frame_input).small()),
+                                        ),
+                                )
+                            })
+                            .when(!engine_opts.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
                                         .ml_auto()
                                         .child(field_label("Engine:", cx))
-                                        .children(RenderEngine::ALL.into_iter().enumerate().map(
-                                            |(i, eng)| {
+                                        .children(engine_opts.iter().enumerate().map(
+                                            |(i, &(label, val))| {
+                                                let active = self.engine == val;
                                                 let b = Button::new(("eng-btn", i))
-                                                    .label(eng.label())
+                                                    .label(label)
                                                     .xsmall()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.engine = eng;
+                                                        this.engine = val.to_string();
                                                         cx.notify();
                                                     }));
-                                                if self.engine == eng {
-                                                    b.primary()
-                                                } else {
-                                                    b.outline()
-                                                }
+                                                if active { b.primary() } else { b.outline() }
                                             },
                                         )),
                                 )
                             }),
                     )
-                    // Output pattern + Custom CLI flags + Add button
+                    // Custom CLI Flags + Add to Queue row
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .when(self.is_blender && self.output_dir.is_some(), |el| {
-                                el.child(
-                                    div()
-                                        .w(px(210.))
-                                        .child(Input::new(&self.output_pattern_input).small()),
-                                )
-                            })
+                            .child(field_label("Flags:", cx))
                             .child(div().flex_1().child(Input::new(&self.extra_args_input).small()))
                             .child(
                                 Button::new("rq-add")
@@ -792,11 +942,66 @@ impl Render for RenderQueuePanel {
                                     })),
                             ),
                     )
+                    // Saved Flag Presets Bar (Apply / Save / Delete)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(field_label("Flag Presets:", cx))
+                            .children(current_presets.into_iter().enumerate().map(|(i, preset)| {
+                                let is_sel =
+                                    self.selected_preset_name.as_deref() == Some(&preset.name);
+                                let label = preset.name.clone();
+                                let b = Button::new(("rq-preset", i))
+                                    .label(label)
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_flag_preset(&preset, window, cx);
+                                    }));
+                                if is_sel { b.primary() } else { b.outline() }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .ml_auto()
+                                    .child(
+                                        div()
+                                            .w(px(160.))
+                                            .child(Input::new(&self.preset_name_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("rq-save-preset")
+                                            .label("Save Flags")
+                                            .icon(IconName::Save)
+                                            .outline()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_flag_preset(window, cx);
+                                            })),
+                                    )
+                                    .when(self.selected_preset_name.is_some(), |el| {
+                                        el.child(
+                                            Button::new("rq-del-preset")
+                                                .icon(IconName::Trash)
+                                                .tooltip("Delete selected flag preset")
+                                                .ghost()
+                                                .xsmall()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.delete_selected_preset(cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
                     // Live command preview
                     .child(
                         div()
                             .px_3()
-                            .py(px(6.))
+                            .py(px(5.))
                             .rounded_md()
                             .bg(theme.background)
                             .border_1()
@@ -818,7 +1023,7 @@ impl Render for RenderQueuePanel {
                     // Left: Job Queue
                     .child(
                         section_card(cx)
-                            .w(px(450.))
+                            .w(px(460.))
                             .min_h_0()
                             .child(
                                 div()
@@ -875,7 +1080,7 @@ impl Render for RenderQueuePanel {
                                             .p_4()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child("Queue is empty. Pick a file above or drag-and-drop .blend files onto this panel.")
+                                            .child("Queue is empty. Pick a renderer profile & scene file above or drag-and-drop scene files onto this panel.")
                                             .into_any_element()
                                     } else {
                                         let len = self.jobs.len();
@@ -901,7 +1106,8 @@ impl Render for RenderQueuePanel {
                                                     .map(|s| format!(" · {s:.1}s"))
                                                     .unwrap_or_default();
                                                 let subtitle = format!(
-                                                    "{}{}",
+                                                    "{} · {}{}",
+                                                    job.renderer.short_label(),
                                                     job.render_mode.label(),
                                                     elapsed
                                                 );

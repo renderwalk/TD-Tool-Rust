@@ -1,4 +1,7 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -43,7 +46,12 @@ pub struct TdToolApp {
 }
 
 impl TdToolApp {
-    pub fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        config: AppConfig,
+        pending_opens: Arc<Mutex<VecDeque<PathBuf>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let active_theme = config.theme;
         let shared_cfg = Arc::new(Mutex::new(config));
         let app_icon = Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec()));
@@ -56,9 +64,46 @@ impl TdToolApp {
         let transcoder_panel = cx.new(|cx| TranscoderPanel::new(shared_cfg.clone(), window, cx));
         let viewer_panel = cx.new(|cx| ViewerPanel::new(shared_cfg.clone(), window, cx));
 
+        let initial_open = pending_opens
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front());
+        let active_tab = if let Some(path) = initial_open {
+            viewer_panel.update(cx, |vp, cx| vp.open_path(path, window, cx));
+            ActiveTab::Viewer
+        } else {
+            ActiveTab::ProjectBuilder
+        };
+
+        // Watch for files opened via macOS Finder "Open With" / Dock drops (cold or already running)
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next_path = pending_opens
+                    .lock()
+                    .ok()
+                    .and_then(|mut q| q.pop_front());
+                if let Some(path) = next_path {
+                    let updated = cx.update_window(window_handle, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.open_in_viewer(path, window, cx);
+                        });
+                        cx.activate(true);
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+            }
+        })
+        .detach();
+
         Self {
             config: shared_cfg,
-            active_tab: ActiveTab::ProjectBuilder,
+            active_tab,
             active_theme,
             app_icon,
             project_builder,
@@ -68,6 +113,13 @@ impl TdToolApp {
             transcoder_panel,
             viewer_panel,
         }
+    }
+
+    pub fn open_in_viewer(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = ActiveTab::Viewer;
+        self.viewer_panel
+            .update(cx, |vp, cx| vp.open_path(path, window, cx));
+        cx.notify();
     }
 
     fn set_theme(&mut self, theme: AppTheme, cx: &mut Context<Self>) {
@@ -272,7 +324,7 @@ impl Render for TdToolApp {
                                         "nav-render",
                                         ActiveTab::RenderQueue,
                                         "Render Queue",
-                                        "Blender & CLI jobs",
+                                        "Multi-renderer CLI",
                                         IconName::Clapperboard,
                                         rq_busy,
                                         cx,

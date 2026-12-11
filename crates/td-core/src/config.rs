@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::project_builder::{ProjectTemplate, default_templates};
-use crate::render_queue::detect_blender_executables;
+use crate::render_queue::{
+    FlagPreset, RendererKind, default_flag_presets, detect_all_renderer_executables,
+};
 use crate::transcoder::detect_ffmpeg_executable;
 
 #[derive(Debug, Error)]
@@ -61,6 +64,9 @@ pub struct AppConfig {
     pub rsync_path: String,
     pub sync_use_rsync: bool,
     pub renderer_executable: Option<PathBuf>,
+    pub selected_renderer: RendererKind,
+    pub renderer_executables: HashMap<RendererKind, PathBuf>,
+    pub render_flag_presets: Vec<FlagPreset>,
     pub last_render_output_dir: Option<PathBuf>,
     pub ffmpeg_path: Option<PathBuf>,
     pub last_transcode_output_dir: Option<PathBuf>,
@@ -68,7 +74,8 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let detected_blender = detect_blender_executables().into_iter().next();
+        let detected_renderers = detect_all_renderer_executables();
+        let detected_blender = detected_renderers.get(&RendererKind::Blender).cloned();
         Self {
             dark_mode: true,
             theme: AppTheme::BlenderDark,
@@ -78,6 +85,9 @@ impl Default for AppConfig {
             rsync_path: "rsync".to_string(),
             sync_use_rsync: false,
             renderer_executable: detected_blender,
+            selected_renderer: RendererKind::Blender,
+            renderer_executables: detected_renderers,
+            render_flag_presets: default_flag_presets(),
             last_render_output_dir: None,
             ffmpeg_path: detect_ffmpeg_executable(),
             last_transcode_output_dir: None,
@@ -105,6 +115,15 @@ pub fn load_config_from(path: &Path) -> Result<AppConfig, ConfigError> {
     }
     if cfg.selected_template >= cfg.templates.len() {
         cfg.selected_template = 0;
+    }
+    if cfg.render_flag_presets.is_empty() {
+        cfg.render_flag_presets = default_flag_presets();
+    }
+    // Migrate legacy single `renderer_executable` into Blender map slot if needed
+    if let Some(legacy) = &cfg.renderer_executable {
+        cfg.renderer_executables
+            .entry(RendererKind::Blender)
+            .or_insert_with(|| legacy.clone());
     }
     Ok(cfg)
 }

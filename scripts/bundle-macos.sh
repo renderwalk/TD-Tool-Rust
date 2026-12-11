@@ -90,6 +90,63 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Video File</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.movie</string>
+                <string>com.apple.quicktime-movie</string>
+                <string>public.mpeg-4</string>
+                <string>public.avi</string>
+            </array>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>mov</string>
+                <string>mp4</string>
+                <string>m4v</string>
+                <string>mkv</string>
+                <string>avi</string>
+                <string>webm</string>
+                <string>mxf</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Image or Image Sequence Frame</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.image</string>
+                <string>public.png</string>
+                <string>public.jpeg</string>
+                <string>public.tiff</string>
+                <string>com.ilm.openexr-image</string>
+            </array>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>png</string>
+                <string>jpg</string>
+                <string>jpeg</string>
+                <string>webp</string>
+                <string>tif</string>
+                <string>tiff</string>
+                <string>exr</string>
+                <string>tga</string>
+                <string>bmp</string>
+                <string>gif</string>
+            </array>
+        </dict>
+    </array>
 ${ICON_PLIST_ENTRY}
 </dict>
 </plist>
