@@ -68,12 +68,10 @@ impl TdToolApp {
             .lock()
             .ok()
             .and_then(|mut q| q.pop_front());
-        let active_tab = if let Some(path) = initial_open {
+        if let Some(path) = initial_open {
             viewer_panel.update(cx, |vp, cx| vp.open_path(path, window, cx));
-            ActiveTab::Viewer
-        } else {
-            ActiveTab::ProjectBuilder
-        };
+        }
+        let active_tab = ActiveTab::Viewer;
 
         // Watch for files opened via macOS Finder "Open With" / Dock drops (cold or already running)
         let window_handle = window.window_handle();
@@ -294,29 +292,29 @@ impl Render for TdToolApp {
                                     .flex_col()
                                     .gap_1()
                                     .child(self.nav_item(
+                                        "nav-viewer",
+                                        ActiveTab::Viewer,
+                                        "Media Viewer",
+                                        "Playback & frame step",
+                                        IconName::MonitorPlay,
+                                        vw_busy,
+                                        cx,
+                                    ))
+                                    .child(self.nav_item(
+                                        "nav-transcode",
+                                        ActiveTab::Transcoder,
+                                        "Transcoder",
+                                        "Video, seq & images",
+                                        IconName::Film,
+                                        tc_busy,
+                                        cx,
+                                    ))
+                                    .child(self.nav_item(
                                         "nav-project",
                                         ActiveTab::ProjectBuilder,
                                         "Project Builder",
                                         "Folder templates",
                                         IconName::ListTree,
-                                        false,
-                                        cx,
-                                    ))
-                                    .child(self.nav_item(
-                                        "nav-sync",
-                                        ActiveTab::FolderSync,
-                                        "Folder Sync",
-                                        "Built-in & rsync",
-                                        IconName::ArrowRightLeft,
-                                        sync_busy,
-                                        cx,
-                                    ))
-                                    .child(self.nav_item(
-                                        "nav-renamer",
-                                        ActiveTab::SequenceRenamer,
-                                        "Sequence Renamer",
-                                        "Batch rename & undo",
-                                        IconName::FilePen,
                                         false,
                                         cx,
                                     ))
@@ -330,21 +328,21 @@ impl Render for TdToolApp {
                                         cx,
                                     ))
                                     .child(self.nav_item(
-                                        "nav-transcode",
-                                        ActiveTab::Transcoder,
-                                        "Transcoder",
-                                        "Video, seq & images",
-                                        IconName::Film,
-                                        tc_busy,
+                                        "nav-renamer",
+                                        ActiveTab::SequenceRenamer,
+                                        "Sequence Renamer",
+                                        "Batch rename & undo",
+                                        IconName::FilePen,
+                                        false,
                                         cx,
                                     ))
                                     .child(self.nav_item(
-                                        "nav-viewer",
-                                        ActiveTab::Viewer,
-                                        "Media Viewer",
-                                        "Playback & frame step",
-                                        IconName::MonitorPlay,
-                                        vw_busy,
+                                        "nav-sync",
+                                        ActiveTab::FolderSync,
+                                        "Folder Sync",
+                                        "Built-in & rsync",
+                                        IconName::ArrowRightLeft,
+                                        sync_busy,
                                         cx,
                                     )),
                             ),
