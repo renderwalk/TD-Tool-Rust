@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -13,9 +14,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use td_core::config::{AppConfig, save_config};
+use td_core::health_check::FrameRangeSpan;
 use td_core::render_queue::{
-    FlagPreset, JobStatus, RenderEvent, RenderJob, RenderMode, RendererKind,
-    detect_renderer_executable, format_command_preview, resolve_executable_path, run_render_queue,
+    FlagPreset, JobStatus, RenderEvent, RenderHistoryEntry, RenderJob, RenderMode, RendererKind,
+    clear_queue_state, detect_renderer_executable, format_command_preview, format_duration_human,
+    load_queue_state, resolve_executable_path, run_render_queue, save_queue_state,
+    summarize_render_history,
 };
 
 use crate::ui_helpers::{
@@ -50,9 +54,15 @@ pub struct RenderQueuePanel {
     start_frame_input: Entity<InputState>,
     end_frame_input: Entity<InputState>,
     step_frame_input: Entity<InputState>,
+    skip_verified_frames: bool,
+    max_retries_input: Entity<InputState>,
 
     next_job_id: u64,
     jobs: Vec<RenderJob>,
+    has_interrupted_recovery: bool,
+    pending_rerender_ranges: Vec<FrameRangeSpan>,
+    active_eta_secs: Option<f64>,
+    render_history: Vec<RenderHistoryEntry>,
     pub is_running: bool,
     cancel_flag: Option<Arc<AtomicBool>>,
     logs: Vec<String>,
@@ -66,15 +76,45 @@ impl RenderQueuePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (renderer, mut renderer_executables, flag_presets, saved_out) = {
+        let (
+            renderer,
+            mut renderer_executables,
+            flag_presets,
+            saved_out,
+            skip_verified_frames,
+            default_max_retries,
+            render_history,
+        ) = {
             let guard = config.lock().unwrap();
             (
                 guard.selected_renderer,
                 guard.renderer_executables.clone(),
                 guard.render_flag_presets.clone(),
                 guard.last_render_output_dir.clone(),
+                guard.default_skip_verified_frames,
+                guard.default_max_retries,
+                guard.render_history.clone(),
             )
         };
+
+        // Check if an interrupted queue was saved on disk from a prior session
+        let (restored_jobs, has_interrupted_recovery) = match load_queue_state() {
+            Some(saved) => {
+                let has_pending = saved.jobs.iter().any(|j| j.status == JobStatus::Pending);
+                if has_pending {
+                    (saved.jobs, saved.interrupted)
+                } else {
+                    (Vec::new(), false)
+                }
+            }
+            None => (Vec::new(), false),
+        };
+        let next_job_id = restored_jobs
+            .iter()
+            .map(|j| j.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
 
         // Ensure auto-detected binary populates if user hasn't set one for the initial renderer
         if !renderer_executables.contains_key(&renderer)
@@ -123,6 +163,11 @@ impl RenderQueuePanel {
                 .placeholder("1")
                 .default_value("1")
         });
+        let max_retries_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("2")
+                .default_value(default_max_retries.to_string())
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&exec_input, |this, _, _: &InputEvent, cx| {
@@ -133,7 +178,7 @@ impl RenderQueuePanel {
                 this.renderer_executables
                     .insert(this.renderer, PathBuf::from(val));
             }
-            this.persist_settings();
+            this.persist_settings(cx);
             cx.notify();
         }));
         subs.push(cx.subscribe_in(
@@ -152,6 +197,7 @@ impl RenderQueuePanel {
             &start_frame_input,
             &end_frame_input,
             &step_frame_input,
+            &max_retries_input,
         ] {
             subs.push(cx.subscribe(inp, |_, _, _: &InputEvent, cx| {
                 cx.notify();
@@ -176,8 +222,14 @@ impl RenderQueuePanel {
             start_frame_input,
             end_frame_input,
             step_frame_input,
-            next_job_id: 1,
-            jobs: Vec::new(),
+            skip_verified_frames,
+            max_retries_input,
+            next_job_id,
+            jobs: restored_jobs,
+            has_interrupted_recovery,
+            pending_rerender_ranges: Vec::new(),
+            active_eta_secs: None,
+            render_history,
             is_running: false,
             cancel_flag: None,
             logs: Vec::new(),
@@ -186,7 +238,25 @@ impl RenderQueuePanel {
         }
     }
 
-    fn persist_settings(&self) {
+    fn persist_queue_disk(&self) {
+        if self.jobs.iter().any(|j| matches!(j.status, JobStatus::Pending | JobStatus::Running)) {
+            save_queue_state(&self.jobs, self.is_running);
+        } else {
+            clear_queue_state();
+        }
+    }
+
+    fn current_max_retries(&self, cx: &App) -> u32 {
+        self.max_retries_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(2)
+            .min(20)
+    }
+
+    fn persist_settings(&self, cx: &App) {
         if let Ok(mut cfg) = self.config.lock() {
             cfg.selected_renderer = self.renderer;
             cfg.renderer_executables = self.renderer_executables.clone();
@@ -196,8 +266,81 @@ impl RenderQueuePanel {
                 .cloned();
             cfg.render_flag_presets = self.flag_presets.clone();
             cfg.last_render_output_dir = self.output_dir.clone();
+            cfg.default_skip_verified_frames = self.skip_verified_frames;
+            cfg.default_max_retries = self.current_max_retries(cx);
+            cfg.render_history = self.render_history.clone();
             let _ = save_config(&cfg);
         }
+    }
+
+    /// Receive bad frame spans from the Sequence Health Checker and queue them for re-render.
+    pub fn enqueue_rerender_ranges(
+        &mut self,
+        output_dir: PathBuf,
+        ranges: Vec<FrameRangeSpan>,
+        cx: &mut Context<Self>,
+    ) {
+        if ranges.is_empty() {
+            return;
+        }
+        self.output_dir = Some(output_dir);
+        self.persist_settings(cx);
+
+        let exe_str = self.exec_input.read(cx).value().trim().to_string();
+        if self.project_file.is_none() || exe_str.is_empty() {
+            let total_frames: usize = ranges.iter().map(FrameRangeSpan::count).sum();
+            let span_count = ranges.len();
+            self.pending_rerender_ranges = ranges;
+            self.feedback = Some((
+                format!(
+                    "Loaded {total_frames} bad frame(s) across {span_count} range(s) from Health Checker. Pick your scene file (and executable) to queue them."
+                ),
+                false,
+            ));
+            cx.notify();
+            return;
+        }
+
+        self.queue_rerender_spans_now(ranges, cx);
+    }
+
+    fn queue_rerender_spans_now(&mut self, ranges: Vec<FrameRangeSpan>, cx: &mut Context<Self>) {
+        let mut added_jobs = 0usize;
+        let mut total_frames = 0usize;
+        for span in ranges {
+            let mut job = self.draft_job(None, cx);
+            if job.executable.as_os_str().is_empty() || job.project_file.as_os_str().is_empty() {
+                break;
+            }
+            job.id = self.next_job_id;
+            self.next_job_id += 1;
+            // Bad frames from Health Checker MUST be overwritten rather than skipped!
+            job.skip_verified_frames = false;
+            job.render_mode = if span.start == span.end {
+                RenderMode::SingleFrame(span.start as i32)
+            } else {
+                RenderMode::FrameRange {
+                    start: span.start as i32,
+                    end: span.end as i32,
+                    step: 1,
+                }
+            };
+            job.frames_total = span.count();
+            total_frames += span.count();
+            self.jobs.push(job);
+            added_jobs += 1;
+        }
+        self.pending_rerender_ranges.clear();
+        self.persist_queue_disk();
+        if added_jobs > 0 {
+            self.feedback = Some((
+                format!(
+                    "Queued {added_jobs} re-render job(s) covering {total_frames} bad frame(s) from Health Checker."
+                ),
+                false,
+            ));
+        }
+        cx.notify();
     }
 
     fn switch_renderer(&mut self, kind: RendererKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -222,7 +365,7 @@ impl RenderQueuePanel {
 
         self.exec_input
             .update(cx, |st, cx| st.set_value(path_str, window, cx));
-        self.persist_settings();
+        self.persist_settings(cx);
         cx.notify();
     }
 
@@ -275,7 +418,7 @@ impl RenderQueuePanel {
         self.selected_preset_name = Some(name);
         self.preset_name_input
             .update(cx, |st, cx| st.set_value("", window, cx));
-        self.persist_settings();
+        self.persist_settings(cx);
         cx.notify();
     }
 
@@ -287,7 +430,7 @@ impl RenderQueuePanel {
         self.flag_presets
             .retain(|p| !(p.renderer == self.renderer && p.name == name));
         if self.flag_presets.len() < before {
-            self.persist_settings();
+            self.persist_settings(cx);
             self.feedback = Some((format!("Deleted flag preset '{name}'."), false));
         }
         cx.notify();
@@ -336,6 +479,15 @@ impl RenderQueuePanel {
 
     fn draft_job(&self, project_override: Option<PathBuf>, cx: &App) -> RenderJob {
         let exe_str = self.exec_input.read(cx).value().trim().to_string();
+        let render_mode = self.current_render_mode(cx);
+        let frames_total = match render_mode {
+            RenderMode::Animation => 0,
+            RenderMode::SingleFrame(_) => 1,
+            RenderMode::FrameRange { start, end, step } if end >= start => {
+                ((end - start) as usize) / (step.max(1) as usize) + 1
+            }
+            RenderMode::FrameRange { .. } => 0,
+        };
         RenderJob {
             id: 0,
             renderer: self.renderer,
@@ -343,13 +495,18 @@ impl RenderQueuePanel {
                 .or_else(|| self.project_file.clone())
                 .unwrap_or_default(),
             executable: resolve_executable_path(&PathBuf::from(exe_str)),
-            render_mode: self.current_render_mode(cx),
+            render_mode,
             output_dir: self.output_dir.clone(),
             output_pattern: self.output_pattern_input.read(cx).value().to_string(),
             engine: self.engine.clone(),
             extra_args: self.extra_args_input.read(cx).value().to_string(),
             status: JobStatus::Pending,
             elapsed_secs: None,
+            skip_verified_frames: self.skip_verified_frames,
+            max_retries: self.current_max_retries(cx),
+            frames_completed: 0,
+            frames_skipped: 0,
+            frames_total,
         }
     }
 
@@ -374,7 +531,7 @@ impl RenderQueuePanel {
                         this.exec_input.update(cx, |state, cx| {
                             state.set_value(resolved_str, window, cx)
                         });
-                        this.persist_settings();
+                        this.persist_settings(cx);
                         this.feedback = None;
                         cx.notify();
                     });
@@ -399,6 +556,13 @@ impl RenderQueuePanel {
                 let _ = this.update(cx, |this, cx| {
                     if paths.len() == 1 {
                         this.project_file = Some(paths[0].clone());
+                        if !this.pending_rerender_ranges.is_empty()
+                            && !this.exec_input.read(cx).value().trim().is_empty()
+                        {
+                            let pending = std::mem::take(&mut this.pending_rerender_ranges);
+                            this.queue_rerender_spans_now(pending, cx);
+                            return;
+                        }
                     } else {
                         let mut added = 0usize;
                         for path in paths {
@@ -411,6 +575,7 @@ impl RenderQueuePanel {
                             }
                         }
                         if added > 0 {
+                            this.persist_queue_disk();
                             this.feedback =
                                 Some((format!("Added {added} job(s) to render queue."), false));
                         } else {
@@ -440,7 +605,7 @@ impl RenderQueuePanel {
             {
                 let _ = this.update(cx, |this, cx| {
                     this.output_dir = Some(dir);
-                    this.persist_settings();
+                    this.persist_settings(cx);
                     cx.notify();
                 });
             }
@@ -467,6 +632,7 @@ impl RenderQueuePanel {
         self.next_job_id += 1;
         let name = job.display_name();
         self.jobs.push(job);
+        self.persist_queue_disk();
         self.feedback = Some((format!("Queued '{name}'."), false));
         cx.notify();
     }
@@ -492,6 +658,7 @@ impl RenderQueuePanel {
             }
         }
         if added > 0 {
+            self.persist_queue_disk();
             self.feedback = Some((format!("Dropped & queued {added} file(s)."), false));
             cx.notify();
         }
@@ -514,7 +681,10 @@ impl RenderQueuePanel {
         }
 
         self.is_running = true;
+        self.has_interrupted_recovery = false;
+        self.active_eta_secs = None;
         self.feedback = None;
+        self.persist_queue_disk();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
         let (tx, rx) = mpsc::channel();
@@ -541,6 +711,8 @@ impl RenderQueuePanel {
                                     if let Some(j) = this.jobs.iter_mut().find(|j| j.id == job_id) {
                                         j.status = JobStatus::Running;
                                     }
+                                    this.active_eta_secs = None;
+                                    this.persist_queue_disk();
                                     this.logs.push(format!("=== [JOB #{job_id}] {command}"));
                                 }
                                 RenderEvent::Log { line, .. } => {
@@ -548,6 +720,28 @@ impl RenderQueuePanel {
                                     if this.logs.len() > 3000 {
                                         this.logs.drain(0..300);
                                     }
+                                }
+                                RenderEvent::FrameProgress {
+                                    job_id,
+                                    completed,
+                                    skipped,
+                                    total,
+                                    eta_secs,
+                                } => {
+                                    if let Some(j) = this.jobs.iter_mut().find(|j| j.id == job_id) {
+                                        j.frames_completed = completed;
+                                        j.frames_skipped = skipped;
+                                        j.frames_total = total;
+                                    }
+                                    this.active_eta_secs = eta_secs;
+                                }
+                                RenderEvent::HistoryRecorded(entry) => {
+                                    this.render_history.push(entry);
+                                    if this.render_history.len() > 200 {
+                                        let excess = this.render_history.len() - 200;
+                                        this.render_history.drain(0..excess);
+                                    }
+                                    this.persist_settings(cx);
                                 }
                                 RenderEvent::JobFinished {
                                     job_id,
@@ -558,6 +752,7 @@ impl RenderQueuePanel {
                                         j.status = status.clone();
                                         j.elapsed_secs = Some(elapsed_secs);
                                     }
+                                    this.persist_queue_disk();
                                     let tag = match &status {
                                         JobStatus::Completed => "[DONE]",
                                         JobStatus::Cancelled => "[CANCELLED]",
@@ -572,6 +767,8 @@ impl RenderQueuePanel {
                                 RenderEvent::QueueCompleted => {
                                     this.is_running = false;
                                     this.cancel_flag = None;
+                                    this.active_eta_secs = None;
+                                    this.persist_queue_disk();
                                     let done_n = this
                                         .jobs
                                         .iter()
@@ -637,6 +834,27 @@ impl Render for RenderQueuePanel {
             .cloned()
             .collect();
 
+        let stats_for_renderer = summarize_render_history(&self.render_history, Some(self.renderer));
+        let stats_all = summarize_render_history(&self.render_history, None);
+        let active_stats = if stats_for_renderer.total_jobs > 0 {
+            (&stats_for_renderer, self.renderer.short_label())
+        } else {
+            (&stats_all, "All")
+        };
+
+        // Estimate queue ETA from historical avg/frame when idle or live ETA when running
+        let est_pending_frames: usize = self
+            .jobs
+            .iter()
+            .filter(|j| j.status == JobStatus::Pending)
+            .filter_map(RenderJob::expected_frame_count)
+            .sum();
+        let historical_eta = active_stats
+            .0
+            .avg_secs_per_frame
+            .filter(|_| est_pending_frames > 0)
+            .map(|avg| avg * est_pending_frames as f64);
+
         div()
             .id("render-queue-root")
             .flex()
@@ -647,11 +865,117 @@ impl Render for RenderQueuePanel {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.queue_dropped_paths(paths.paths(), cx);
             }))
-            .child(panel_header(
-                "Render Queue",
-                "Renderer-agnostic CLI batch queue with presets for Blender, Maya, Houdini, C4D, Arnold, AE, Nuke, and Custom CLIs.",
-                cx,
-            ))
+            .child(panel_header("Render Queue", cx))
+            // Interrupted Queue Auto-Resume Banner
+            .when(self.has_interrupted_recovery && pending_count > 0 && !self.is_running, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.warning.opacity(0.14))
+                        .border_1()
+                        .border_color(theme.warning.opacity(0.45))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.warning)
+                                .child(format!(
+                                    "Recovered {pending_count} unfinished job(s) from an interrupted render session."
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("rq-resume-interrupted")
+                                        .label("Resume Queue")
+                                        .icon(IconName::Play)
+                                        .primary()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_queue(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("rq-dismiss-recovery")
+                                        .label("Dismiss")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.has_interrupted_recovery = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Pending Health Checker Handoff Banner (if scene file wasn't chosen yet)
+            .when(!self.pending_rerender_ranges.is_empty(), |el| {
+                let n_ranges = self.pending_rerender_ranges.len();
+                let n_frames: usize = self
+                    .pending_rerender_ranges
+                    .iter()
+                    .map(FrameRangeSpan::count)
+                    .sum();
+                let can_queue = self.project_file.is_some()
+                    && !self.exec_input.read(cx).value().trim().is_empty();
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.info.opacity(0.14))
+                        .border_1()
+                        .border_color(theme.info.opacity(0.45))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.info)
+                                .child(format!(
+                                    "Health Checker handoff ready: {n_frames} bad frame(s) in {n_ranges} range(s). Choose a scene file above to queue them."
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("rq-commit-handoff")
+                                        .label("Queue Bad Ranges")
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(!can_queue)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let pending =
+                                                std::mem::take(&mut this.pending_rerender_ranges);
+                                            this.queue_rerender_spans_now(pending, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("rq-clear-handoff")
+                                        .label("Cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_rerender_ranges.clear();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
             // Job Composer Card
             .child(
                 section_card(cx)
@@ -709,7 +1033,7 @@ impl Render for RenderQueuePanel {
                                             this.exec_input.update(cx, |st, cx| {
                                                 st.set_value(s, window, cx)
                                             });
-                                            this.persist_settings();
+                                            this.persist_settings(cx);
                                             cx.notify();
                                         })),
                                 )
@@ -791,7 +1115,7 @@ impl Render for RenderQueuePanel {
                                         .xsmall()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.output_dir = None;
-                                            this.persist_settings();
+                                            this.persist_settings(cx);
                                             cx.notify();
                                         })),
                                 )
@@ -923,14 +1247,31 @@ impl Render for RenderQueuePanel {
                                 )
                             }),
                     )
-                    // Custom CLI Flags + Add to Queue row
+                    // Custom CLI Flags + Resilience Options + Add to Queue row
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(field_label("Flags:", cx))
-                            .child(div().flex_1().child(Input::new(&self.extra_args_input).small()))
+                            .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.extra_args_input).small()))
+                            .child(
+                                Checkbox::new("rq-skip-verified")
+                                    .label("Skip verified frames")
+                                    .checked(self.skip_verified_frames)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.skip_verified_frames = *checked;
+                                        this.persist_settings(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(field_label("Retries:", cx))
+                            .child(
+                                div()
+                                    .w(px(46.))
+                                    .child(Input::new(&self.max_retries_input).small()),
+                            )
                             .child(
                                 Button::new("rq-add")
                                     .label("Add to Queue")
@@ -1049,6 +1390,7 @@ impl Render for RenderQueuePanel {
                                                             j.status == JobStatus::Pending
                                                                 || j.status == JobStatus::Running
                                                         });
+                                                        this.persist_queue_disk();
                                                         cx.notify();
                                                     })),
                                             )
@@ -1060,6 +1402,8 @@ impl Render for RenderQueuePanel {
                                                     .disabled(self.is_running || self.jobs.is_empty())
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.jobs.clear();
+                                                        this.has_interrupted_recovery = false;
+                                                        this.persist_queue_disk();
                                                         cx.notify();
                                                     })),
                                             ),
@@ -1103,12 +1447,32 @@ impl Render for RenderQueuePanel {
                                                 );
                                                 let elapsed = job
                                                     .elapsed_secs
-                                                    .map(|s| format!(" · {s:.1}s"))
+                                                    .map(|s| format!(" · {}", format_duration_human(s)))
                                                     .unwrap_or_default();
+                                                let prog = if job.frames_total > 0
+                                                    && (job.frames_completed > 0 || job.frames_skipped > 0)
+                                                {
+                                                    if job.frames_skipped > 0 {
+                                                        format!(
+                                                            " · {}/{}f ({} skip)",
+                                                            job.frames_completed,
+                                                            job.frames_total,
+                                                            job.frames_skipped
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            " · {}/{}f",
+                                                            job.frames_completed, job.frames_total
+                                                        )
+                                                    }
+                                                } else {
+                                                    String::new()
+                                                };
                                                 let subtitle = format!(
-                                                    "{} · {}{}",
+                                                    "{} · {}{}{}",
                                                     job.renderer.short_label(),
                                                     job.render_mode.label(),
+                                                    prog,
                                                     elapsed
                                                 );
 
@@ -1199,7 +1563,10 @@ impl Render for RenderQueuePanel {
                                                                             if let Some(j) = this.jobs.iter_mut().find(|j| j.id == job_id) {
                                                                                 j.status = JobStatus::Pending;
                                                                                 j.elapsed_secs = None;
+                                                                                j.frames_completed = 0;
+                                                                                j.frames_skipped = 0;
                                                                             }
+                                                                            this.persist_queue_disk();
                                                                             cx.notify();
                                                                         })),
                                                                 )
@@ -1212,6 +1579,7 @@ impl Render for RenderQueuePanel {
                                                                         .xsmall()
                                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                                             this.jobs.retain(|j| j.id != job_id);
+                                                                            this.persist_queue_disk();
                                                                             cx.notify();
                                                                         })),
                                                                 )
@@ -1257,6 +1625,36 @@ impl Render for RenderQueuePanel {
                                             .flex()
                                             .items_center()
                                             .gap_2()
+                                            .when_some(active_stats.0.avg_secs_per_frame, |el, avg| {
+                                                el.child(status_badge(
+                                                    format!(
+                                                        "{} Stats: {}f · {:.1}s/f",
+                                                        active_stats.1,
+                                                        active_stats.0.total_frames,
+                                                        avg
+                                                    ),
+                                                    BadgeKind::Neutral,
+                                                    cx,
+                                                ))
+                                            })
+                                            .when_some(
+                                                self.active_eta_secs.or(historical_eta),
+                                                |el, eta| {
+                                                    let prefix = if self.is_running {
+                                                        "ETA ~"
+                                                    } else {
+                                                        "Est ~"
+                                                    };
+                                                    el.child(status_badge(
+                                                        format!(
+                                                            "{prefix}{}",
+                                                            format_duration_human(eta)
+                                                        ),
+                                                        BadgeKind::Info,
+                                                        cx,
+                                                    ))
+                                                },
+                                            )
                                             .child(if self.is_running {
                                                 status_badge("Rendering", BadgeKind::Info, cx)
                                             } else {

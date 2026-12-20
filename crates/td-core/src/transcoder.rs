@@ -15,6 +15,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::viewer::{MediaKind, probe_video};
+
 #[derive(Debug, Error)]
 pub enum TranscodeError {
     #[error("FFmpeg executable not found or not configured")]
@@ -312,6 +314,324 @@ pub enum TranscodeInput {
     ImageFile(PathBuf),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BurnInPosition {
+    #[default]
+    BottomBar,
+    TopBar,
+    TopAndBottom,
+}
+
+impl BurnInPosition {
+    pub const ALL: [BurnInPosition; 3] = [Self::BottomBar, Self::TopBar, Self::TopAndBottom];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::BottomBar => "Bottom",
+            Self::TopBar => "Top",
+            Self::TopAndBottom => "Top + Bottom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WatermarkPosition {
+    #[default]
+    Center,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+}
+
+impl WatermarkPosition {
+    pub const ALL: [WatermarkPosition; 4] = [
+        Self::Center,
+        Self::TopRight,
+        Self::BottomRight,
+        Self::BottomLeft,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Center => "Center",
+            Self::TopRight => "Top Right",
+            Self::BottomRight => "Bottom Right",
+            Self::BottomLeft => "Bottom Left",
+        }
+    }
+}
+
+fn default_slate_secs() -> u32 {
+    2
+}
+
+fn default_watermark_opacity() -> u8 {
+    30
+}
+
+/// Review & Delivery options integrated into the Transcoder (burn-ins, slate, watermark).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewDeliveryOptions {
+    pub burnin_enabled: bool,
+    pub burnin_filename: bool,
+    pub burnin_timecode: bool,
+    pub burnin_frame_number: bool,
+    pub burnin_version: String,
+    pub burnin_position: BurnInPosition,
+
+    pub slate_enabled: bool,
+    #[serde(default = "default_slate_secs")]
+    pub slate_duration_secs: u32,
+    pub slate_show: String,
+    pub slate_shot: String,
+    pub slate_artist: String,
+    pub slate_notes: String,
+
+    pub watermark_enabled: bool,
+    pub watermark_text: String,
+    pub watermark_image: Option<PathBuf>,
+    #[serde(default = "default_watermark_opacity")]
+    pub watermark_opacity_pct: u8,
+    pub watermark_position: WatermarkPosition,
+}
+
+impl Default for ReviewDeliveryOptions {
+    fn default() -> Self {
+        Self {
+            burnin_enabled: false,
+            burnin_filename: true,
+            burnin_timecode: true,
+            burnin_frame_number: true,
+            burnin_version: "v001".into(),
+            burnin_position: BurnInPosition::BottomBar,
+            slate_enabled: false,
+            slate_duration_secs: 2,
+            slate_show: String::new(),
+            slate_shot: String::new(),
+            slate_artist: String::new(),
+            slate_notes: String::new(),
+            watermark_enabled: false,
+            watermark_text: "CLIENT REVIEW - DO NOT DISTRIBUTE".into(),
+            watermark_image: None,
+            watermark_opacity_pct: 30,
+            watermark_position: WatermarkPosition::Center,
+        }
+    }
+}
+
+impl ReviewDeliveryOptions {
+    pub fn has_any_overlay(&self) -> bool {
+        self.burnin_enabled || self.slate_enabled || self.watermark_enabled
+    }
+
+    pub fn summary_tag(&self) -> Option<String> {
+        let mut tags = Vec::new();
+        if self.burnin_enabled {
+            tags.push("Burn-in");
+        }
+        if self.slate_enabled {
+            tags.push("Slate");
+        }
+        if self.watermark_enabled {
+            tags.push("Watermark");
+        }
+        if tags.is_empty() {
+            None
+        } else {
+            Some(tags.join("+"))
+        }
+    }
+}
+
+/// Delivery specification template for automated pre/post-encode compliance checking.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeliverySpec {
+    pub name: String,
+    pub allowed_extensions: Vec<String>,
+    pub allowed_codecs: Vec<String>,
+    pub expected_width: Option<u32>,
+    pub expected_height: Option<u32>,
+    pub expected_fps: Option<f64>,
+    pub require_even_dims: bool,
+    pub min_duration_secs: Option<f64>,
+}
+
+pub fn default_delivery_specs() -> Vec<DeliverySpec> {
+    vec![
+        DeliverySpec {
+            name: "Client Review (1080p H.264 MP4)".into(),
+            allowed_extensions: vec!["mp4".into()],
+            allowed_codecs: vec!["h264".into()],
+            expected_width: Some(1920),
+            expected_height: Some(1080),
+            expected_fps: None,
+            require_even_dims: true,
+            min_duration_secs: Some(0.1),
+        },
+        DeliverySpec {
+            name: "Broadcast Master (1080p24 ProRes MOV)".into(),
+            allowed_extensions: vec!["mov".into()],
+            allowed_codecs: vec!["prores".into()],
+            expected_width: Some(1920),
+            expected_height: Some(1080),
+            expected_fps: Some(24.0),
+            require_even_dims: true,
+            min_duration_secs: Some(0.1),
+        },
+        DeliverySpec {
+            name: "4K UHD Delivery (3840x2160)".into(),
+            allowed_extensions: vec!["mov".into(), "mp4".into()],
+            allowed_codecs: vec!["prores".into(), "hevc".into(), "h265".into(), "h264".into()],
+            expected_width: Some(3840),
+            expected_height: Some(2160),
+            expected_fps: None,
+            require_even_dims: true,
+            min_duration_secs: Some(0.1),
+        },
+    ]
+}
+
+#[derive(Debug, Clone)]
+pub struct DeliveryCheckItem {
+    pub rule: String,
+    pub expected: String,
+    pub actual: String,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeliveryValidationReport {
+    pub spec_name: String,
+    pub file_path: PathBuf,
+    pub checks: Vec<DeliveryCheckItem>,
+}
+
+impl DeliveryValidationReport {
+    pub fn passed(&self) -> bool {
+        !self.checks.is_empty() && self.checks.iter().all(|c| c.passed)
+    }
+}
+
+/// Validate a rendered movie file against a `DeliverySpec`.
+pub fn validate_delivery_spec(
+    path: &Path,
+    spec: &DeliverySpec,
+    ffmpeg_hint: Option<&Path>,
+) -> DeliveryValidationReport {
+    let mut checks = Vec::new();
+
+    // 1. File existence & non-zero size
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    checks.push(DeliveryCheckItem {
+        rule: "File Exists & Non-Empty".into(),
+        expected: "> 0 bytes".into(),
+        actual: if size > 0 {
+            format!("{size} bytes")
+        } else {
+            "Missing or 0 bytes".into()
+        },
+        passed: size > 0,
+    });
+
+    // 2. Container extension
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if !spec.allowed_extensions.is_empty() {
+        let ok = spec
+            .allowed_extensions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&ext));
+        checks.push(DeliveryCheckItem {
+            rule: "Container".into(),
+            expected: spec.allowed_extensions.join(" / "),
+            actual: if ext.is_empty() { "(none)".into() } else { ext },
+            passed: ok,
+        });
+    }
+
+    // 3. Stream metadata via ffprobe/ffmpeg if available
+    if size > 0 {
+        match probe_video(path, ffmpeg_hint) {
+            Ok(info) => {
+                if let MediaKind::Video {
+                    codec,
+                    native_fps,
+                    duration_secs,
+                    ..
+                } = &info.kind
+                {
+                    if !spec.allowed_codecs.is_empty() {
+                        let ok = spec
+                            .allowed_codecs
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(codec));
+                        checks.push(DeliveryCheckItem {
+                            rule: "Video Codec".into(),
+                            expected: spec.allowed_codecs.join(" / "),
+                            actual: codec.clone(),
+                            passed: ok,
+                        });
+                    }
+                    if let (Some(ew), Some(eh)) = (spec.expected_width, spec.expected_height) {
+                        let ok = info.width == ew && info.height == eh;
+                        checks.push(DeliveryCheckItem {
+                            rule: "Resolution".into(),
+                            expected: format!("{ew}x{eh}"),
+                            actual: format!("{}x{}", info.width, info.height),
+                            passed: ok,
+                        });
+                    }
+                    if spec.require_even_dims {
+                        let ok = info.width.is_multiple_of(2) && info.height.is_multiple_of(2);
+                        checks.push(DeliveryCheckItem {
+                            rule: "Even Dimensions".into(),
+                            expected: "Width & Height even".into(),
+                            actual: format!("{}x{}", info.width, info.height),
+                            passed: ok,
+                        });
+                    }
+                    if let Some(efps) = spec.expected_fps {
+                        let ok = (native_fps - efps).abs() < 0.08;
+                        checks.push(DeliveryCheckItem {
+                            rule: "Framerate".into(),
+                            expected: format!("{efps:.3} fps"),
+                            actual: format!("{native_fps:.3} fps"),
+                            passed: ok,
+                        });
+                    }
+                    if let Some(min_d) = spec.min_duration_secs {
+                        let ok = *duration_secs >= min_d;
+                        checks.push(DeliveryCheckItem {
+                            rule: "Duration".into(),
+                            expected: format!(">= {min_d:.1}s"),
+                            actual: format!("{duration_secs:.2}s"),
+                            passed: ok,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                checks.push(DeliveryCheckItem {
+                    rule: "Stream Probe (FFprobe)".into(),
+                    expected: "Readable video stream".into(),
+                    actual: e.to_string(),
+                    passed: false,
+                });
+            }
+        }
+    }
+
+    DeliveryValidationReport {
+        spec_name: spec.name.clone(),
+        file_path: path.to_path_buf(),
+        checks,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TranscodeJob {
     pub id: u64,
@@ -327,6 +647,7 @@ pub struct TranscodeJob {
     pub image_format: ImageOutputFormat,
     pub jpeg_quality: u8,
     pub overwrite: bool,
+    pub review: ReviewDeliveryOptions,
     pub status: TranscodeJobStatus,
     pub elapsed_secs: Option<f64>,
 }
@@ -350,7 +671,7 @@ impl TranscodeJob {
     }
 
     pub fn preset_summary(&self) -> String {
-        match &self.input {
+        let base = match &self.input {
             TranscodeInput::VideoFile(_) => {
                 if self.video_preset.uses_crf() {
                     format!("{} · CRF {}", self.video_preset.label(), self.crf)
@@ -368,6 +689,11 @@ impl TranscodeJob {
                     self.image_format.label().to_string()
                 }
             }
+        };
+        if let Some(tag) = self.review.summary_tag() {
+            format!("{base} · [{tag}]")
+        } else {
+            base
         }
     }
 
@@ -556,7 +882,82 @@ pub fn compute_output_path(
     candidate
 }
 
-/// Build safe FFmpeg argv for video-to-video or image-sequence-to-video jobs.
+fn escape_drawtext(raw: &str) -> String {
+    raw.replace('\\', r"\\")
+        .replace(':', r"\:")
+        .replace('\'', r"\'")
+        .replace('%', r"\%")
+}
+
+/// Build FFmpeg `drawtext` filters for burn-ins and text watermarks.
+fn build_review_video_filters(job: &TranscodeJob) -> Vec<String> {
+    let mut filters = Vec::new();
+    let rev = &job.review;
+
+    if rev.burnin_enabled {
+        let mut left_parts = Vec::new();
+        if rev.burnin_filename {
+            left_parts.push(escape_drawtext(&job.display_source()));
+        }
+        if !rev.burnin_version.trim().is_empty() {
+            left_parts.push(escape_drawtext(rev.burnin_version.trim()));
+        }
+        let left_text = left_parts.join("  |  ");
+
+        let y_top = "14";
+        let y_bot = "h-th-14";
+        let (left_y, right_y) = match rev.burnin_position {
+            BurnInPosition::BottomBar => (y_bot, y_bot),
+            BurnInPosition::TopBar => (y_top, y_top),
+            BurnInPosition::TopAndBottom => (y_top, y_bot),
+        };
+
+        if !left_text.is_empty() {
+            filters.push(format!(
+                "drawtext=text='{left_text}':x=18:y={left_y}:fontsize=22:fontcolor=white@0.92:box=1:boxcolor=black@0.55:boxborderw=8"
+            ));
+        }
+
+        if rev.burnin_timecode {
+            let rate = job.fps.ffmpeg_value();
+            filters.push(format!(
+                "drawtext=timecode='00\\:00\\:00\\:00':rate={rate}:x=(w-tw)/2:y={right_y}:fontsize=22:fontcolor=white@0.92:box=1:boxcolor=black@0.55:boxborderw=8"
+            ));
+        }
+
+        if rev.burnin_frame_number {
+            let start_num = match &job.input {
+                TranscodeInput::ImageSequence(s) => s.start_frame,
+                _ => 1,
+            };
+            filters.push(format!(
+                "drawtext=text='F\\:%{{eif\\:n+{start_num}\\:d\\:4}}':x=w-tw-18:y={right_y}:fontsize=22:fontcolor=white@0.92:box=1:boxcolor=black@0.55:boxborderw=8"
+            ));
+        }
+    }
+
+    if rev.watermark_enabled
+        && rev.watermark_image.is_none()
+        && !rev.watermark_text.trim().is_empty()
+    {
+        let txt = escape_drawtext(rev.watermark_text.trim());
+        let alpha = (rev.watermark_opacity_pct.clamp(5, 100) as f32) / 100.0;
+        let (wx, wy) = match rev.watermark_position {
+            WatermarkPosition::Center => ("(w-tw)/2", "(h-th)/2"),
+            WatermarkPosition::TopRight => ("w-tw-24", "24"),
+            WatermarkPosition::BottomRight => ("w-tw-24", "h-th-56"),
+            WatermarkPosition::BottomLeft => ("24", "h-th-56"),
+        };
+        filters.push(format!(
+            "drawtext=text='{txt}':x={wx}:y={wy}:fontsize=36:fontcolor=white@{alpha:.2}"
+        ));
+    }
+
+    filters
+}
+
+/// Build safe FFmpeg argv for video-to-video or image-sequence-to-video jobs,
+/// including optional burn-ins, head slate, and text or PNG logo watermarking.
 pub fn build_ffmpeg_args(job: &TranscodeJob) -> Result<Vec<String>, TranscodeError> {
     let mut args = Vec::new();
     args.push("-hide_banner".into());
@@ -585,13 +986,116 @@ pub fn build_ffmpeg_args(job: &TranscodeJob) -> Result<Vec<String>, TranscodeErr
         }
     }
 
+    let has_logo_wm = job.review.watermark_enabled
+        && job
+            .review
+            .watermark_image
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty());
+
+    if has_logo_wm && let Some(wm_path) = &job.review.watermark_image {
+        args.push("-i".into());
+        args.push(wm_path.to_string_lossy().to_string());
+    }
+
     let enforce_even = matches!(
         job.video_preset,
         VideoPreset::Mp4H264 | VideoPreset::Mp4H265 | VideoPreset::WebmVp9
     );
+
+    let mut base_filters: Vec<String> = Vec::new();
     if let Some(vf) = job.scale.ffmpeg_filter(enforce_even) {
+        base_filters.push(vf.to_string());
+    }
+    base_filters.extend(build_review_video_filters(job));
+
+    if job.review.slate_enabled || has_logo_wm {
+        // Use -filter_complex for logo overlay and/or prepended head slate
+        let mut graph = String::new();
+        let main_chain = if base_filters.is_empty() {
+            "null".to_string()
+        } else {
+            base_filters.join(",")
+        };
+        graph.push_str(&format!("[0:v]{main_chain}[vmain]"));
+
+        let mut current_v = "[vmain]".to_string();
+
+        if has_logo_wm {
+            let alpha = (job.review.watermark_opacity_pct.clamp(5, 100) as f32) / 100.0;
+            let pos = match job.review.watermark_position {
+                WatermarkPosition::Center => "(W-w)/2:(H-h)/2",
+                WatermarkPosition::TopRight => "W-w-24:24",
+                WatermarkPosition::BottomRight => "W-w-24:H-h-56",
+                WatermarkPosition::BottomLeft => "24:H-h-56",
+            };
+            graph.push_str(&format!(
+                ";[1:v]format=rgba,colorchannelmixer=aa={alpha:.2}[wm];{current_v}[wm]overlay={pos}[vwm]"
+            ));
+            current_v = "[vwm]".to_string();
+        }
+
+        if job.review.slate_enabled {
+            let dur = job.review.slate_duration_secs.clamp(1, 15);
+            let rate = job.fps.ffmpeg_value();
+            let (sw, sh) = match job.scale {
+                ScalePreset::Uhd4k => (3840, 2160),
+                ScalePreset::Hd720p => (1280, 720),
+                _ => (1920, 1080),
+            };
+            let show = escape_drawtext(if job.review.slate_show.trim().is_empty() {
+                "TD-TOOL REVIEW"
+            } else {
+                job.review.slate_show.trim()
+            });
+            let default_shot = job.display_source();
+            let shot = escape_drawtext(if job.review.slate_shot.trim().is_empty() {
+                &default_shot
+            } else {
+                job.review.slate_shot.trim()
+            });
+            let ver = escape_drawtext(job.review.burnin_version.trim());
+            let artist = escape_drawtext(job.review.slate_artist.trim());
+            let notes = escape_drawtext(job.review.slate_notes.trim());
+            let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+            let mut slate_chain = format!(
+                "color=c=0x16181c:s={sw}x{sh}:d={dur}:r={rate},\
+drawtext=text='{show}':x=100:y=160:fontsize=52:fontcolor=white,\
+drawtext=text='Shot\\: {shot}   {ver}':x=100:y=250:fontsize=34:fontcolor=0xD0D8E0,\
+drawtext=text='Date\\: {date}   FPS\\: {}   Res\\: {sw}x{sh}':x=100:y=320:fontsize=26:fontcolor=0x9AA4B0",
+                job.fps.label()
+            );
+            if !artist.is_empty() {
+                slate_chain.push_str(&format!(
+                    ",drawtext=text='Artist\\: {artist}':x=100:y=380:fontsize=26:fontcolor=0x9AA4B0"
+                ));
+            }
+            if !notes.is_empty() {
+                slate_chain.push_str(&format!(
+                    ",drawtext=text='Notes\\: {notes}':x=100:y=450:fontsize=24:fontcolor=0xB8C2CC"
+                ));
+            }
+            graph.push_str(&format!(
+                ";{slate_chain}[vslate];{current_v}scale={sw}:{sh}:force_original_aspect_ratio=decrease,pad={sw}:{sh}:(ow-iw)/2:(oh-ih)/2,setsar=1[vfit];[vslate][vfit]concat=n=2:v=1:a=0[vout]"
+            ));
+            current_v = "[vout]".to_string();
+        }
+
+        args.push("-filter_complex".into());
+        args.push(graph);
+        args.push("-map".into());
+        args.push(current_v);
+        if matches!(job.input, TranscodeInput::VideoFile(_))
+            && job.audio != AudioOption::Strip
+            && !job.review.slate_enabled
+        {
+            args.push("-map".into());
+            args.push("0:a?".into());
+        }
+    } else if !base_filters.is_empty() {
         args.push("-vf".into());
-        args.push(vf.into());
+        args.push(base_filters.join(","));
     }
 
     match job.video_preset {
@@ -1035,6 +1539,7 @@ mod tests {
             image_format: ImageOutputFormat::Jpeg,
             jpeg_quality: 90,
             overwrite: true,
+            review: ReviewDeliveryOptions::default(),
             status: TranscodeJobStatus::Pending,
             elapsed_secs: None,
         };
@@ -1071,6 +1576,7 @@ mod tests {
             image_format: ImageOutputFormat::Jpeg,
             jpeg_quality: 90,
             overwrite: false,
+            review: ReviewDeliveryOptions::default(),
             status: TranscodeJobStatus::Pending,
             elapsed_secs: None,
         };
@@ -1108,6 +1614,7 @@ mod tests {
             image_format: ImageOutputFormat::Jpeg,
             jpeg_quality: 88,
             overwrite: true,
+            review: ReviewDeliveryOptions::default(),
             status: TranscodeJobStatus::Pending,
             elapsed_secs: None,
         };
@@ -1125,5 +1632,62 @@ mod tests {
         let decoded_webp = image::open(&dst_webp).unwrap();
         assert_eq!(decoded_webp.width(), 64);
         assert_eq!(decoded_webp.height(), 32);
+    }
+
+    #[test]
+    fn builds_review_burnin_slate_and_watermark_ffmpeg_graph() {
+        let review = ReviewDeliveryOptions {
+            burnin_enabled: true,
+            burnin_filename: true,
+            burnin_timecode: true,
+            burnin_frame_number: true,
+            burnin_version: "v004".into(),
+            slate_enabled: true,
+            slate_duration_secs: 2,
+            slate_show: "HYPERION".into(),
+            slate_shot: "SH010".into(),
+            slate_artist: "TD".into(),
+            watermark_enabled: true,
+            watermark_text: "CLIENT REVIEW".into(),
+            ..Default::default()
+        };
+        let job = TranscodeJob {
+            id: 9,
+            input: TranscodeInput::VideoFile(PathBuf::from("/renders/sh010.mov")),
+            output_path: PathBuf::from("/review/sh010_v004_review.mp4"),
+            video_preset: VideoPreset::Mp4H264,
+            crf: 18,
+            audio: AudioOption::Aac192k,
+            scale: ScalePreset::Hd1080p,
+            fps: FrameRatePreset::Fps24,
+            exr_srgb_gamma: false,
+            extra_ffmpeg_args: String::new(),
+            image_format: ImageOutputFormat::Jpeg,
+            jpeg_quality: 90,
+            overwrite: true,
+            review,
+            status: TranscodeJobStatus::Pending,
+            elapsed_secs: None,
+        };
+        let args = build_ffmpeg_args(&job).unwrap();
+        assert!(args.contains(&"-filter_complex".to_string()));
+        let graph = args
+            .iter()
+            .skip_while(|a| *a != "-filter_complex")
+            .nth(1)
+            .unwrap();
+        assert!(graph.contains("drawtext="));
+        assert!(graph.contains("HYPERION"));
+        assert!(graph.contains("CLIENT REVIEW"));
+        assert!(graph.contains("concat=n=2:v=1:a=0"));
+
+        // Delivery spec validation catches missing/wrong-extension files
+        let dir = tempdir().unwrap();
+        let dummy = dir.path().join("bad.avi");
+        fs::write(&dummy, b"tiny").unwrap();
+        let spec = &default_delivery_specs()[0];
+        let report = validate_delivery_spec(&dummy, spec, None);
+        assert!(!report.passed());
+        assert!(report.checks.iter().any(|c| c.rule == "Container" && !c.passed));
     }
 }

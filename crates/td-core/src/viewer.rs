@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -7,11 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::Duration;
 
+use exr::prelude::{FlatSamples, MetaData, read_all_flat_layers_from_file};
 use image::imageops::FilterType;
+use rayon::prelude::*;
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::color_engine::{
+    CubeLut, GradeSettings, apply_grade_bgra8_to_bgra, apply_grade_f32_to_bgra,
+};
 use crate::renamer::natural_cmp;
 use crate::transcoder::{detect_ffmpeg_executable, is_image_file, is_video_file};
 
@@ -33,7 +39,7 @@ pub enum ViewerError {
     Image(#[from] image::ImageError),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreviewScale {
     Fast720p,
     Fit1080p,
@@ -81,6 +87,43 @@ pub enum MediaKind {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExrLayerInfo {
+    /// Display name / AOV identifier (e.g. `"RGBA"`, `"Combined"`, `"DiffCol"`, `"Normal"`).
+    pub name: String,
+    pub channels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CompareMode {
+    #[default]
+    Off,
+    ShowB,
+    Wipe,
+    Difference,
+    SideBySide,
+}
+
+impl CompareMode {
+    pub const ALL: [CompareMode; 5] = [
+        Self::Off,
+        Self::ShowB,
+        Self::Wipe,
+        Self::Difference,
+        Self::SideBySide,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Off => "A Only",
+            Self::ShowB => "B Only",
+            Self::Wipe => "A/B Wipe",
+            Self::Difference => "Diff |A-B|",
+            Self::SideBySide => "Side-by-Side",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
     pub title: String,
@@ -89,6 +132,8 @@ pub struct MediaInfo {
     pub height: u32,
     pub frame_count: usize,
     pub fps: f64,
+    pub is_exr: bool,
+    pub exr_layers: Vec<ExrLayerInfo>,
 }
 
 impl MediaInfo {
@@ -138,13 +183,26 @@ impl MediaInfo {
     }
 }
 
-/// Decoded frame in BGRA pixel layout ready for GPUI's `RenderImage`.
+/// Decoded frame in BGRA pixel layout ready for GPUI's `RenderImage`,
+/// plus an optional scene-linear `f32` RGBA buffer for HDR EXR grading & pixel inspection.
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
     pub index: usize,
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    pub rgba_f32: Option<Vec<f32>>,
+}
+
+impl DecodedFrame {
+    /// Produce a graded BGRA8 buffer using the current Exposure/Gamma/Color/Channel/LUT settings.
+    pub fn render_graded_bgra(&self, grade: &GradeSettings, lut: Option<&CubeLut>) -> Vec<u8> {
+        if let Some(f32_buf) = &self.rgba_f32 {
+            apply_grade_f32_to_bgra(f32_buf, grade, lut)
+        } else {
+            apply_grade_bgra8_to_bgra(&self.bgra, grade, lut)
+        }
+    }
 }
 
 pub const FPS_PRESETS: &[(&str, f64)] = &[
@@ -349,6 +407,8 @@ pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, ViewerEr
         height,
         frame_count: nb_frames.max(1),
         fps,
+        is_exr: false,
+        exr_layers: Vec::new(),
     })
 }
 
@@ -442,6 +502,8 @@ pub fn probe_video(path: &Path, ffmpeg_hint: Option<&Path>) -> Result<MediaInfo,
         height,
         frame_count,
         fps,
+        is_exr: false,
+        exr_layers: Vec::new(),
     })
 }
 
@@ -651,8 +713,29 @@ pub fn load_image_sequence_from_path(
     }
 
     // Read image dimensions quickly without full decode when supported
-    let (width, height) = image::image_dimensions(&frames[0].path)
-        .or_else(|_| image::open(&frames[0].path).map(|im| (im.width(), im.height())))
+    let first_path = &frames[0].path;
+    let is_exr = first_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exr"));
+    let exr_layers = if is_exr {
+        inspect_exr_layers(first_path)
+    } else {
+        Vec::new()
+    };
+
+    let (width, height) = image::image_dimensions(first_path)
+        .or_else(|_| {
+            if is_exr {
+                MetaData::read_from_file(first_path, false)
+                    .ok()
+                    .and_then(|m| m.headers.first().map(|h| (h.layer_size.0 as u32, h.layer_size.1 as u32)))
+                    .ok_or_else(|| {
+                        image::ImageError::IoError(std::io::Error::other("EXR header read failed"))
+                    })
+            } else {
+                image::open(first_path).map(|im| (im.width(), im.height()))
+            }
+        })
         .unwrap_or((1920, 1080));
 
     let frame_count = frames.len();
@@ -667,15 +750,256 @@ pub fn load_image_sequence_from_path(
         height,
         frame_count,
         fps: default_fps.clamp(1.0, 240.0),
+        is_exr,
+        exr_layers,
+    })
+}
+
+/// Inspect OpenEXR header metadata (without decoding pixels) to list every layer / AOV group.
+pub fn inspect_exr_layers(path: &Path) -> Vec<ExrLayerInfo> {
+    let Ok(meta) = MetaData::read_from_file(path, false) else {
+        return Vec::new();
+    };
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (hdr_idx, header) in meta.headers.iter().enumerate() {
+        let header_layer = header
+            .own_attributes
+            .layer_name
+            .as_ref()
+            .map(|t| t.to_string())
+            .filter(|s| !s.is_empty());
+
+        for ch in &header.channels.list {
+            let full_name = ch.name.to_string();
+            let (layer_key, ch_short) = if let Some(ref hl) = header_layer {
+                (hl.clone(), full_name)
+            } else if let Some((prefix, suffix)) = full_name.rsplit_once('.') {
+                (prefix.to_string(), suffix.to_string())
+            } else if meta.headers.len() > 1 {
+                (format!("Part {}", hdr_idx + 1), full_name)
+            } else {
+                ("RGBA".to_string(), full_name)
+            };
+            grouped.entry(layer_key).or_default().push(ch_short);
+        }
+    }
+
+    let mut out: Vec<ExrLayerInfo> = grouped
+        .into_iter()
+        .map(|(name, channels)| ExrLayerInfo { name, channels })
+        .collect();
+
+    // Put RGBA / Combined first for convenient default viewing
+    out.sort_by_key(|l| {
+        let lc = l.name.to_lowercase();
+        let prio = if lc == "rgba" || lc == "combined" || lc.ends_with(".combined") || lc == "beauty"
+        {
+            0
+        } else {
+            1
+        };
+        (prio, l.name.clone())
+    });
+    out
+}
+
+fn flat_samples_to_f32_vec(samples: &FlatSamples) -> Vec<f32> {
+    match samples {
+        FlatSamples::F16(v) => v.iter().map(|h| h.to_f32()).collect(),
+        FlatSamples::F32(v) => v.clone(),
+        FlatSamples::U32(v) => v.iter().map(|&u| u as f32 / u32::MAX as f32).collect(),
+    }
+}
+
+fn downsample_rgba_f32_bilinear(
+    src: &[f32],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<f32> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut dst = vec![0.0f32; dw * dh * 4];
+
+    dst.par_chunks_mut(dw * 4).enumerate().for_each(|(dy, row)| {
+        let sy_f = (dy as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
+        let y0 = (sy_f.floor().max(0.0) as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = (sy_f - y0 as f32).clamp(0.0, 1.0);
+
+        for dx in 0..dw {
+            let sx_f = (dx as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5;
+            let x0 = (sx_f.floor().max(0.0) as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = (sx_f - x0 as f32).clamp(0.0, 1.0);
+
+            let i00 = (y0 * sw + x0) * 4;
+            let i10 = (y0 * sw + x1) * 4;
+            let i01 = (y1 * sw + x0) * 4;
+            let i11 = (y1 * sw + x1) * 4;
+            let dst_i = dx * 4;
+
+            for c in 0..4 {
+                let top = src[i00 + c] * (1.0 - fx) + src[i10 + c] * fx;
+                let bot = src[i01 + c] * (1.0 - fx) + src[i11 + c] * fx;
+                row[dst_i + c] = top * (1.0 - fy) + bot * fy;
+            }
+        }
+    });
+    dst
+}
+
+/// Decode a specific OpenEXR layer/AOV in true scene-linear `f32` RGBA (supporting multi-part & prefixed AOVs).
+pub fn decode_exr_layer_frame(
+    path: &Path,
+    index: usize,
+    layer_filter: Option<&str>,
+    scale: PreviewScale,
+) -> Result<DecodedFrame, ViewerError> {
+    let image = read_all_flat_layers_from_file(path).map_err(|e| ViewerError::DecodeFailed {
+        frame: index,
+        message: format!("EXR decode failed: {e}"),
+    })?;
+
+    let target_name = layer_filter.filter(|s| !s.is_empty());
+
+    // Collect matching channels `(short_channel_name, Vec<f32>)` and layer dimensions
+    let mut matched_size: Option<(usize, usize)> = None;
+    let mut matched_channels: Vec<(String, Vec<f32>)> = Vec::new();
+    let mut fallback_size: Option<(usize, usize)> = None;
+    let mut fallback_channels: Vec<(String, Vec<f32>)> = Vec::new();
+
+    for (part_idx, layer) in image.layer_data.iter().enumerate() {
+        let lw = layer.size.0;
+        let lh = layer.size.1;
+        let header_layer = layer
+            .attributes
+            .layer_name
+            .as_ref()
+            .map(|t| t.to_string())
+            .filter(|s| !s.is_empty());
+
+        for ch in &layer.channel_data.list {
+            let full_name = ch.name.to_string();
+            let (layer_key, ch_short) = if let Some(ref hl) = header_layer {
+                (hl.clone(), full_name)
+            } else if let Some((prefix, suffix)) = full_name.rsplit_once('.') {
+                (prefix.to_string(), suffix.to_string())
+            } else if image.layer_data.len() > 1 {
+                (format!("Part {}", part_idx + 1), full_name)
+            } else {
+                ("RGBA".to_string(), full_name)
+            };
+
+            if fallback_size.is_none() || fallback_size == Some((lw, lh)) {
+                fallback_size = Some((lw, lh));
+                if fallback_channels.len() < 4 {
+                    fallback_channels.push((ch_short.clone(), flat_samples_to_f32_vec(&ch.sample_data)));
+                }
+            }
+
+            let is_match = match target_name {
+                Some(want) => layer_key.eq_ignore_ascii_case(want),
+                None => {
+                    let lc = layer_key.to_lowercase();
+                    lc == "rgba" || lc == "combined" || lc.ends_with(".combined") || lc == "beauty"
+                }
+            };
+
+            if is_match {
+                matched_size = Some((lw, lh));
+                matched_channels.push((ch_short, flat_samples_to_f32_vec(&ch.sample_data)));
+            }
+        }
+    }
+
+    let ((src_w, src_h), channels) = if let Some(sz) = matched_size
+        && !matched_channels.is_empty()
+    {
+        (sz, matched_channels)
+    } else if let Some(sz) = fallback_size
+        && !fallback_channels.is_empty()
+    {
+        (sz, fallback_channels)
+    } else {
+        return Err(ViewerError::DecodeFailed {
+            frame: index,
+            message: "No decodable EXR channels found".into(),
+        });
+    };
+
+    let find_ch = |names: &[&str]| -> Option<&[f32]> {
+        for want in names {
+            if let Some((_, data)) = channels
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(want))
+            {
+                return Some(data.as_slice());
+            }
+        }
+        None
+    };
+
+    let ch_r = find_ch(&["R", "Red", "X", "U"])
+        .or_else(|| find_ch(&["Y", "V", "Z", "Depth"]))
+        .or_else(|| channels.first().map(|(_, d)| d.as_slice()));
+    let ch_g = find_ch(&["G", "Green", "Y", "V"]).or(ch_r);
+    let ch_b = find_ch(&["B", "Blue", "Z", "W"]).or(ch_r);
+    let ch_a = find_ch(&["A", "Alpha"]);
+
+    let px_count = src_w * src_h;
+    let mut rgba_f32 = vec![0.0f32; px_count * 4];
+    for i in 0..px_count {
+        let base = i * 4;
+        rgba_f32[base] = ch_r.and_then(|c| c.get(i).copied()).unwrap_or(0.0);
+        rgba_f32[base + 1] = ch_g.and_then(|c| c.get(i).copied()).unwrap_or(0.0);
+        rgba_f32[base + 2] = ch_b.and_then(|c| c.get(i).copied()).unwrap_or(0.0);
+        rgba_f32[base + 3] = ch_a.and_then(|c| c.get(i).copied()).unwrap_or(1.0);
+    }
+
+    let (tw, th) = compute_preview_dimensions(src_w as u32, src_h as u32, scale);
+    let final_f32 = downsample_rgba_f32_bilinear(&rgba_f32, src_w as u32, src_h as u32, tw, th);
+    let default_bgra = apply_grade_f32_to_bgra(&final_f32, &GradeSettings::default(), None);
+
+    Ok(DecodedFrame {
+        index,
+        width: tw,
+        height: th,
+        bgra: default_bgra,
+        rgba_f32: Some(final_f32),
     })
 }
 
 /// Decode an image file into BGRA bytes (GPUI's native `RenderImage` layout).
+/// OpenEXR files are decoded via `decode_exr_layer_frame` preserving full linear `f32` HDR precision.
 pub fn decode_image_frame_bgra(
     path: &Path,
     index: usize,
     scale: PreviewScale,
 ) -> Result<DecodedFrame, ViewerError> {
+    decode_image_frame_with_layer(path, index, None, scale)
+}
+
+pub fn decode_image_frame_with_layer(
+    path: &Path,
+    index: usize,
+    exr_layer: Option<&str>,
+    scale: PreviewScale,
+) -> Result<DecodedFrame, ViewerError> {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exr"))
+    {
+        return decode_exr_layer_frame(path, index, exr_layer, scale);
+    }
+
     let img = image::open(path)?;
     let (tw, th) = compute_preview_dimensions(img.width(), img.height(), scale);
     let resized = if tw != img.width() || th != img.height() {
@@ -694,6 +1018,7 @@ pub fn decode_image_frame_bgra(
         width: w,
         height: h,
         bgra: rgba.into_raw(),
+        rgba_f32: None,
     })
 }
 
@@ -756,6 +1081,7 @@ pub fn decode_video_frame_bgra(
         width: pw,
         height: ph,
         bgra,
+        rgba_f32: None,
     })
 }
 
@@ -766,6 +1092,17 @@ pub fn decode_single_frame(
     scale: PreviewScale,
     ffmpeg_hint: Option<&Path>,
 ) -> Result<DecodedFrame, ViewerError> {
+    decode_single_frame_with_layer(media, frame_index, scale, None, ffmpeg_hint)
+}
+
+/// Decode any single frame with optional EXR layer/AOV selection.
+pub fn decode_single_frame_with_layer(
+    media: &MediaInfo,
+    frame_index: usize,
+    scale: PreviewScale,
+    exr_layer: Option<&str>,
+    ffmpeg_hint: Option<&Path>,
+) -> Result<DecodedFrame, ViewerError> {
     let idx = frame_index.min(media.frame_count.saturating_sub(1));
     match &media.kind {
         MediaKind::ImageSequence { frames, .. } => {
@@ -773,9 +1110,105 @@ pub fn decode_single_frame(
                 frame: idx,
                 message: "Frame index out of range".into(),
             })?;
-            decode_image_frame_bgra(&frame.path, idx, scale)
+            decode_image_frame_with_layer(&frame.path, idx, exr_layer, scale)
         }
         MediaKind::Video { .. } => decode_video_frame_bgra(media, idx, scale, ffmpeg_hint),
+    }
+}
+
+/// Composite A and B graded BGRA8 frames according to `CompareMode` (Wipe, Difference, SideBySide, ShowB).
+#[allow(clippy::too_many_arguments)]
+pub fn composite_ab_bgra(
+    a_bgra: &[u8],
+    a_w: u32,
+    a_h: u32,
+    b_bgra: &[u8],
+    b_w: u32,
+    b_h: u32,
+    mode: CompareMode,
+    wipe_x: f32,
+    diff_gain: f32,
+) -> (u32, u32, Vec<u8>) {
+    match mode {
+        CompareMode::Off => (a_w, a_h, a_bgra.to_vec()),
+        CompareMode::ShowB => (b_w, b_h, b_bgra.to_vec()),
+        CompareMode::Wipe => {
+            let w = a_w as usize;
+            let h = a_h as usize;
+            let bw = b_w.max(1) as usize;
+            let bh = b_h.max(1) as usize;
+            let split_col = ((w as f32) * wipe_x.clamp(0.0, 1.0)).round() as usize;
+            let mut out = vec![0u8; w * h * 4];
+
+            out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                let by = (y * bh) / h.max(1);
+                for x in 0..w {
+                    let dst = x * 4;
+                    if x.abs_diff(split_col) <= 1 {
+                        // Crisp bright wipe divider line
+                        row[dst] = 240;
+                        row[dst + 1] = 210;
+                        row[dst + 2] = 60;
+                        row[dst + 3] = 255;
+                    } else if x < split_col {
+                        let src = (y * w + x) * 4;
+                        row[dst..dst + 4].copy_from_slice(&a_bgra[src..src + 4]);
+                    } else {
+                        let bx = (x * bw) / w.max(1);
+                        let src = (by * bw + bx) * 4;
+                        row[dst..dst + 4].copy_from_slice(&b_bgra[src..src + 4]);
+                    }
+                }
+            });
+            (a_w, a_h, out)
+        }
+        CompareMode::Difference => {
+            let w = a_w as usize;
+            let h = a_h as usize;
+            let bw = b_w.max(1) as usize;
+            let bh = b_h.max(1) as usize;
+            let gain = diff_gain.clamp(1.0, 16.0);
+            let mut out = vec![0u8; w * h * 4];
+
+            out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                let by = (y * bh) / h.max(1);
+                for x in 0..w {
+                    let bx = (x * bw) / w.max(1);
+                    let ia = (y * w + x) * 4;
+                    let ib = (by * bw + bx) * 4;
+                    let dst = x * 4;
+                    for c in 0..3 {
+                        let d = (a_bgra[ia + c] as i16 - b_bgra[ib + c] as i16).abs() as f32;
+                        row[dst + c] = (d * gain).min(255.0) as u8;
+                    }
+                    row[dst + 3] = 255;
+                }
+            });
+            (a_w, a_h, out)
+        }
+        CompareMode::SideBySide => {
+            let half_w = a_w as usize;
+            let total_w = half_w * 2;
+            let h = a_h as usize;
+            let bw = b_w.max(1) as usize;
+            let bh = b_h.max(1) as usize;
+            let mut out = vec![0u8; total_w * h * 4];
+
+            out.par_chunks_mut(total_w * 4)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let a_row_start = y * half_w * 4;
+                    row[..half_w * 4].copy_from_slice(&a_bgra[a_row_start..a_row_start + half_w * 4]);
+                    let by = (y * bh) / h.max(1);
+                    for x in 0..half_w {
+                        let bx = (x * bw) / half_w.max(1);
+                        let src = (by * bw + bx) * 4;
+                        let dst = (half_w + x) * 4;
+                        row[dst..dst + 4].copy_from_slice(&b_bgra[src..src + 4]);
+                    }
+                });
+            (a_w * 2, a_h, out)
+        }
     }
 }
 
@@ -883,6 +1316,7 @@ pub fn stream_video_frames(
                 width: pw,
                 height: ph,
                 bgra: buf,
+                rgba_f32: None,
             }),
             &cancel,
         ) {
@@ -992,5 +1426,60 @@ mod tests {
             Some(PathBuf::from("/Volumes/Drive/clip.mov"))
         );
         assert_eq!(parse_open_url_or_path("-psn_0_12345"), None);
+    }
+
+    #[test]
+    fn inspects_and_decodes_multilayer_exr_and_composites_ab_wipe_diff() {
+        use exr::prelude::*;
+        let dir = tempdir().unwrap();
+        let exr_path = dir.path().join("comp_1001.exr");
+
+        // Write a 2-layer MultiLayer EXR ("Combined" + "Diffuse")
+        let combined = Layer::new(
+            (8, 4),
+            LayerAttributes::named("Combined"),
+            Encoding::FAST_LOSSLESS,
+            AnyChannels::sort(SmallVec::from_vec(vec![
+                AnyChannel::new("R", FlatSamples::F32(vec![1.5; 32])),
+                AnyChannel::new("G", FlatSamples::F32(vec![0.5; 32])),
+                AnyChannel::new("B", FlatSamples::F32(vec![0.2; 32])),
+            ])),
+        );
+        let diffuse = Layer::new(
+            (8, 4),
+            LayerAttributes::named("Diffuse"),
+            Encoding::FAST_LOSSLESS,
+            AnyChannels::sort(SmallVec::from_vec(vec![
+                AnyChannel::new("R", FlatSamples::F32(vec![0.1; 32])),
+                AnyChannel::new("G", FlatSamples::F32(vec![0.9; 32])),
+                AnyChannel::new("B", FlatSamples::F32(vec![0.3; 32])),
+            ])),
+        );
+        let img = Image::empty(ImageAttributes::with_size((8, 4)))
+            .with_layer(combined)
+            .with_layer(diffuse);
+        img.write().to_file(&exr_path).unwrap();
+
+        let layers = inspect_exr_layers(&exr_path);
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].name, "Combined");
+        assert_eq!(layers[1].name, "Diffuse");
+
+        let diff_frame = decode_exr_layer_frame(&exr_path, 0, Some("Diffuse"), PreviewScale::FullRes).unwrap();
+        let fbuf = diff_frame.rgba_f32.as_ref().unwrap();
+        assert!((fbuf[0] - 0.1).abs() < 1e-4);
+        assert!((fbuf[1] - 0.9).abs() < 1e-4);
+
+        // Test A/B Wipe & Difference compositing
+        let a = vec![20, 40, 200, 255].repeat(8 * 4);
+        let b = vec![200, 40, 20, 255].repeat(8 * 4);
+        let (ww, wh, wiped) = composite_ab_bgra(&a, 8, 4, &b, 8, 4, CompareMode::Wipe, 0.5, 1.0);
+        assert_eq!((ww, wh), (8, 4));
+        // Left side (x=0) comes from A, right side (x=7) comes from B
+        assert_eq!(&wiped[0..4], &[20, 40, 200, 255]);
+        assert_eq!(&wiped[7 * 4..8 * 4], &[200, 40, 20, 255]);
+
+        let (_, _, diffed) = composite_ab_bgra(&a, 8, 4, &b, 8, 4, CompareMode::Difference, 0.5, 1.0);
+        assert_eq!(&diffed[0..4], &[180, 0, 180, 255]);
     }
 }

@@ -10,13 +10,12 @@ pub enum BadgeKind {
     Danger,
 }
 
-pub fn panel_header(title: &str, subtitle: &str, cx: &App) -> Div {
+pub fn panel_header(title: &str, cx: &App) -> Div {
     let theme = cx.theme();
     div()
         .flex()
-        .flex_col()
-        .gap_1()
-        .pb_3()
+        .items_center()
+        .pb_2()
         .border_b_1()
         .border_color(theme.border)
         .child(
@@ -25,12 +24,6 @@ pub fn panel_header(title: &str, subtitle: &str, cx: &App) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(title.to_string()),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(subtitle.to_string()),
         )
 }
 
@@ -130,7 +123,14 @@ pub fn log_console(id: impl Into<ElementId>, lines: &[String], empty_hint: &str,
                     theme.danger
                 } else if line.contains("[DONE]") {
                     theme.success
-                } else if line.contains("[DELETE]") || line.contains("[RMDIR]") {
+                } else if line.contains("[SKIP]") {
+                    theme.info
+                } else if line.contains("[DELETE]")
+                    || line.contains("[RMDIR]")
+                    || line.contains("[RETRY")
+                    || line.contains("[WARN]")
+                    || line.contains("[CANCEL")
+                {
                     theme.warning
                 } else {
                     theme.foreground

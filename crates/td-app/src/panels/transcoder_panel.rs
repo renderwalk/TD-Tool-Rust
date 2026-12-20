@@ -13,12 +13,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use td_core::config::{AppConfig, save_config};
+use td_core::presets::TranscoderPreset;
 use td_core::renamer::natural_cmp;
 use td_core::transcoder::{
-    AudioOption, FrameRatePreset, ImageOutputFormat, ScalePreset, TranscodeEvent, TranscodeInput,
-    TranscodeJob, TranscodeJobStatus, TranscodeMode, VideoPreset, compute_output_path,
-    detect_ffmpeg_executable, detect_image_sequences, format_ffmpeg_preview, is_image_file,
-    is_video_file, run_transcode_batch,
+    AudioOption, BurnInPosition, DeliverySpec, DeliveryValidationReport, FrameRatePreset,
+    ImageOutputFormat, ReviewDeliveryOptions, ScalePreset, TranscodeEvent, TranscodeInput,
+    TranscodeJob, TranscodeJobStatus, TranscodeMode, VideoPreset, WatermarkPosition,
+    compute_output_path, default_delivery_specs, detect_ffmpeg_executable, detect_image_sequences,
+    format_ffmpeg_preview, is_image_file, is_video_file, run_transcode_batch,
+    validate_delivery_spec,
 };
 
 use crate::ui_helpers::{
@@ -28,6 +31,10 @@ use crate::ui_helpers::{
 
 pub struct TranscoderPanel {
     config: Arc<Mutex<AppConfig>>,
+    presets: Vec<TranscoderPreset>,
+    selected_preset: Option<String>,
+    preset_name_input: Entity<InputState>,
+
     mode: TranscodeMode,
     ffmpeg_input: Entity<InputState>,
     output_dir: Option<PathBuf>,
@@ -46,6 +53,32 @@ pub struct TranscoderPanel {
     image_format: ImageOutputFormat,
     jpeg_quality_input: Entity<InputState>,
 
+    // Review & Delivery Tools (Burn-ins, Slate, Watermark, Delivery Spec Validator)
+    show_review_tools: bool,
+    burnin_enabled: bool,
+    burnin_filename: bool,
+    burnin_timecode: bool,
+    burnin_frame_number: bool,
+    burnin_version_input: Entity<InputState>,
+    burnin_position: BurnInPosition,
+    slate_enabled: bool,
+    slate_duration_input: Entity<InputState>,
+    slate_show_input: Entity<InputState>,
+    slate_shot_input: Entity<InputState>,
+    slate_artist_input: Entity<InputState>,
+    slate_notes_input: Entity<InputState>,
+    watermark_enabled: bool,
+    watermark_text_input: Entity<InputState>,
+    watermark_image: Option<PathBuf>,
+    watermark_opacity_pct: u8,
+    watermark_position: WatermarkPosition,
+
+    // Delivery Spec Validator
+    show_validator: bool,
+    delivery_specs: Vec<DeliverySpec>,
+    selected_spec_idx: usize,
+    validation_report: Option<DeliveryValidationReport>,
+
     // Queue & runner state
     next_job_id: u64,
     jobs: Vec<TranscodeJob>,
@@ -63,13 +96,16 @@ impl TranscoderPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let detected = detect_ffmpeg_executable();
-        let (saved_ffmpeg, saved_out) = {
+        let (saved_ffmpeg, saved_out, presets) = {
             let guard = config.lock().unwrap();
             (
                 guard.ffmpeg_path.clone().or(detected),
                 guard.last_transcode_output_dir.clone(),
+                guard.presets.transcoder.clone(),
             )
         };
+        let preset_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Transcode preset name..."));
 
         let ffmpeg_default = saved_ffmpeg
             .map(|p| p.display().to_string())
@@ -94,13 +130,52 @@ impl TranscoderPanel {
                 .placeholder("90")
                 .default_value("90")
         });
+        let burnin_version_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("v001")
+                .default_value("v001")
+        });
+        let slate_duration_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("2")
+                .default_value("2")
+        });
+        let slate_show_input = cx.new(|cx| InputState::new(window, cx).placeholder("Show / Project"));
+        let slate_shot_input = cx.new(|cx| InputState::new(window, cx).placeholder("Shot (auto)"));
+        let slate_artist_input = cx.new(|cx| InputState::new(window, cx).placeholder("Artist"));
+        let slate_notes_input = cx.new(|cx| InputState::new(window, cx).placeholder("Review notes..."));
+        let watermark_text_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("CLIENT REVIEW - DO NOT DISTRIBUTE")
+                .default_value("CLIENT REVIEW - DO NOT DISTRIBUTE")
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&ffmpeg_input, |this, _, _: &InputEvent, cx| {
             this.persist_settings(cx);
             cx.notify();
         }));
-        for inp in [&crf_input, &extra_args_input, &jpeg_quality_input] {
+        subs.push(cx.subscribe_in(
+            &preset_name_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_preset(window, cx);
+                }
+            },
+        ));
+        for inp in [
+            &crf_input,
+            &extra_args_input,
+            &jpeg_quality_input,
+            &burnin_version_input,
+            &slate_duration_input,
+            &slate_show_input,
+            &slate_shot_input,
+            &slate_artist_input,
+            &slate_notes_input,
+            &watermark_text_input,
+        ] {
             subs.push(cx.subscribe(inp, |_, _, _: &InputEvent, cx| {
                 cx.notify();
             }));
@@ -108,6 +183,9 @@ impl TranscoderPanel {
 
         Self {
             config,
+            presets,
+            selected_preset: None,
+            preset_name_input,
             mode: TranscodeMode::VideoToVideo,
             ffmpeg_input,
             output_dir: saved_out,
@@ -121,6 +199,28 @@ impl TranscoderPanel {
             extra_args_input,
             image_format: ImageOutputFormat::Jpeg,
             jpeg_quality_input,
+            show_review_tools: false,
+            burnin_enabled: false,
+            burnin_filename: true,
+            burnin_timecode: true,
+            burnin_frame_number: true,
+            burnin_version_input,
+            burnin_position: BurnInPosition::BottomBar,
+            slate_enabled: false,
+            slate_duration_input,
+            slate_show_input,
+            slate_shot_input,
+            slate_artist_input,
+            slate_notes_input,
+            watermark_enabled: false,
+            watermark_text_input,
+            watermark_image: None,
+            watermark_opacity_pct: 30,
+            watermark_position: WatermarkPosition::Center,
+            show_validator: false,
+            delivery_specs: default_delivery_specs(),
+            selected_spec_idx: 0,
+            validation_report: None,
             next_job_id: 1,
             jobs: Vec::new(),
             is_running: false,
@@ -129,6 +229,96 @@ impl TranscoderPanel {
             feedback: None,
             _subscriptions: subs,
         }
+    }
+
+    fn current_review_options(&self, cx: &App) -> ReviewDeliveryOptions {
+        ReviewDeliveryOptions {
+            burnin_enabled: self.burnin_enabled,
+            burnin_filename: self.burnin_filename,
+            burnin_timecode: self.burnin_timecode,
+            burnin_frame_number: self.burnin_frame_number,
+            burnin_version: self.burnin_version_input.read(cx).value().to_string(),
+            burnin_position: self.burnin_position,
+            slate_enabled: self.slate_enabled,
+            slate_duration_secs: self
+                .slate_duration_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(2)
+                .clamp(1, 15),
+            slate_show: self.slate_show_input.read(cx).value().to_string(),
+            slate_shot: self.slate_shot_input.read(cx).value().to_string(),
+            slate_artist: self.slate_artist_input.read(cx).value().to_string(),
+            slate_notes: self.slate_notes_input.read(cx).value().to_string(),
+            watermark_enabled: self.watermark_enabled,
+            watermark_text: self.watermark_text_input.read(cx).value().to_string(),
+            watermark_image: self.watermark_image.clone(),
+            watermark_opacity_pct: self.watermark_opacity_pct,
+            watermark_position: self.watermark_position,
+        }
+    }
+
+    fn pick_watermark_logo(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose PNG Watermark Logo Image".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.watermark_image = Some(path);
+                    this.watermark_enabled = true;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn pick_and_validate_file(&mut self, cx: &mut Context<Self>) {
+        let Some(spec) = self.delivery_specs.get(self.selected_spec_idx).cloned() else {
+            return;
+        };
+        let ff_str = self.ffmpeg_input.read(cx).value().trim().to_string();
+        let ff_hint = if ff_str.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(ff_str))
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose Delivery Movie File to Validate".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let report = validate_delivery_spec(&path, &spec, ff_hint.as_deref());
+                let _ = this.update(cx, |this, cx| {
+                    let ok = report.passed();
+                    let spec_n = report.spec_name.clone();
+                    this.validation_report = Some(report);
+                    this.feedback = Some((
+                        if ok {
+                            format!("Delivery Spec PASSED: {spec_n}")
+                        } else {
+                            format!("Delivery Spec FAILED: {spec_n} — see check details.")
+                        },
+                        !ok,
+                    ));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn persist_settings(&self, cx: &App) {
@@ -140,8 +330,108 @@ impl TranscoderPanel {
                 Some(PathBuf::from(ff))
             };
             cfg.last_transcode_output_dir = self.output_dir.clone();
+            cfg.presets.transcoder = self.presets.clone();
             let _ = save_config(&cfg);
         }
+    }
+
+    fn apply_preset(
+        &mut self,
+        p: &TranscoderPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mode = p.mode;
+        self.video_preset = p.video_preset;
+        self.audio = p.audio;
+        self.scale = p.scale;
+        self.fps = p.fps;
+        self.exr_srgb_gamma = p.exr_srgb_gamma;
+        self.image_format = p.image_format;
+        self.overwrite = p.overwrite;
+        self.burnin_enabled = p.review.burnin_enabled;
+        self.burnin_filename = p.review.burnin_filename;
+        self.burnin_timecode = p.review.burnin_timecode;
+        self.burnin_frame_number = p.review.burnin_frame_number;
+        self.burnin_position = p.review.burnin_position;
+        self.slate_enabled = p.review.slate_enabled;
+        self.watermark_enabled = p.review.watermark_enabled;
+        self.watermark_image = p.review.watermark_image.clone();
+        self.watermark_opacity_pct = p.review.watermark_opacity_pct;
+        self.watermark_position = p.review.watermark_position;
+        if p.review.has_any_overlay() {
+            self.show_review_tools = true;
+        }
+        let crf = p.crf.clone();
+        let extra = p.extra_ffmpeg_args.clone();
+        let jq = p.jpeg_quality.clone();
+        let ver = p.review.burnin_version.clone();
+        let sdur = p.review.slate_duration_secs.to_string();
+        let wm_txt = p.review.watermark_text.clone();
+        self.crf_input
+            .update(cx, |st, cx| st.set_value(crf, window, cx));
+        self.extra_args_input
+            .update(cx, |st, cx| st.set_value(extra, window, cx));
+        self.jpeg_quality_input
+            .update(cx, |st, cx| st.set_value(jq, window, cx));
+        self.burnin_version_input
+            .update(cx, |st, cx| st.set_value(ver, window, cx));
+        self.slate_duration_input
+            .update(cx, |st, cx| st.set_value(sdur, window, cx));
+        self.watermark_text_input
+            .update(cx, |st, cx| st.set_value(wm_txt, window, cx));
+        self.selected_preset = Some(p.name.clone());
+        self.feedback = Some((format!("Applied transcoder preset '{}'.", p.name), false));
+        cx.notify();
+    }
+
+    fn save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.preset_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.feedback = Some(("Enter a preset name first.".into(), true));
+            cx.notify();
+            return;
+        }
+        let preset = TranscoderPreset {
+            name: name.clone(),
+            mode: self.mode,
+            video_preset: self.video_preset,
+            crf: self.crf_input.read(cx).value().to_string(),
+            audio: self.audio,
+            scale: self.scale,
+            fps: self.fps,
+            exr_srgb_gamma: self.exr_srgb_gamma,
+            extra_ffmpeg_args: self.extra_args_input.read(cx).value().to_string(),
+            image_format: self.image_format,
+            jpeg_quality: self.jpeg_quality_input.read(cx).value().to_string(),
+            overwrite: self.overwrite,
+            review: self.current_review_options(cx),
+        };
+        if let Some(ex) = self
+            .presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&name))
+        {
+            *ex = preset;
+        } else {
+            self.presets.push(preset);
+        }
+        self.selected_preset = Some(name.clone());
+        self.preset_name_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.persist_settings(cx);
+        self.feedback = Some((format!("Saved transcoder preset '{name}'."), false));
+        cx.notify();
+    }
+
+    fn delete_selected_preset(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.selected_preset.take() else {
+            return;
+        };
+        self.presets.retain(|p| p.name != name);
+        self.persist_settings(cx);
+        self.feedback = Some((format!("Deleted transcoder preset '{name}'."), false));
+        cx.notify();
     }
 
     fn has_valid_ffmpeg(&self, cx: &App) -> bool {
@@ -198,6 +488,7 @@ impl TranscoderPanel {
             image_format: self.image_format,
             jpeg_quality: self.parsed_jpeg_quality(cx),
             overwrite: self.overwrite,
+            review: self.current_review_options(cx),
             status: TranscodeJobStatus::Pending,
             elapsed_secs: None,
         }
@@ -245,6 +536,7 @@ impl TranscoderPanel {
             image_format: self.image_format,
             jpeg_quality: self.parsed_jpeg_quality(cx),
             overwrite: self.overwrite,
+            review: self.current_review_options(cx),
             status: TranscodeJobStatus::Pending,
             elapsed_secs: None,
         }
@@ -588,14 +880,63 @@ impl Render for TranscoderPanel {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.queue_paths(paths.paths(), cx);
             }))
-            .child(panel_header(
-                "Batch Transcoder",
-                "Convert QuickTime ProRes to MP4 (H.264/H.265), compile image sequences into video, or batch-convert images.",
-                cx,
-            ))
+            .child(panel_header("Batch Transcoder & Review Delivery", cx))
             // Configuration & Input Card
             .child(
                 section_card(cx)
+                    // Saved Presets Bar
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(field_label("Presets:", cx))
+                            .children(self.presets.clone().into_iter().enumerate().map(|(i, p)| {
+                                let active = self.selected_preset.as_deref() == Some(&p.name);
+                                let b = Button::new(("tc-preset", i))
+                                    .label(p.name.clone())
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_preset(&p, window, cx);
+                                    }));
+                                if active { b.primary() } else { b.outline() }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .ml_auto()
+                                    .child(
+                                        div()
+                                            .w(px(160.))
+                                            .child(Input::new(&self.preset_name_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("tc-save-preset")
+                                            .label("Save")
+                                            .icon(IconName::Save)
+                                            .outline()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_preset(window, cx);
+                                            })),
+                                    )
+                                    .when(self.selected_preset.is_some(), |el| {
+                                        el.child(
+                                            Button::new("tc-del-preset")
+                                                .icon(IconName::Trash)
+                                                .tooltip("Delete selected preset")
+                                                .ghost()
+                                                .xsmall()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.delete_selected_preset(cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
                     // Mode Tabs + FFmpeg Status
                     .child(
                         div()
@@ -619,7 +960,42 @@ impl Render for TranscoderPanel {
                                             b.outline()
                                         }
                                     }),
-                                ),
+                                )
+                                .child({
+                                    let rev_tag = self.current_review_options(cx).summary_tag();
+                                    let label = match rev_tag {
+                                        Some(t) => format!("Review & Delivery ({t})"),
+                                        None => "Review & Delivery".into(),
+                                    };
+                                    let b = Button::new("tc-toggle-review")
+                                        .label(label)
+                                        .icon(IconName::Clapperboard)
+                                        .small()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_review_tools = !this.show_review_tools;
+                                            cx.notify();
+                                        }));
+                                    if self.show_review_tools {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    }
+                                })
+                                .child({
+                                    let b = Button::new("tc-toggle-validator")
+                                        .label("Delivery Spec Check")
+                                        .icon(IconName::ShieldCheck)
+                                        .small()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_validator = !this.show_validator;
+                                            cx.notify();
+                                        }));
+                                    if self.show_validator {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    }
+                                }),
                             )
                             .child(if self.mode == TranscodeMode::ImageToImage {
                                 status_badge(
@@ -799,6 +1175,335 @@ impl Render for TranscoderPanel {
                                 }),
                         )
                         .child(Input::new(&self.extra_args_input).small())
+                        // Collapsible Review & Delivery Tools (Burn-ins, Head Slate, Watermark)
+                        .when(self.show_review_tools, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    // Burn-in row
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Checkbox::new("tc-burnin")
+                                                    .label("Burn-Ins")
+                                                    .checked(self.burnin_enabled)
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.burnin_enabled = *checked;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .when(self.burnin_enabled, |r| {
+                                                r.child(
+                                                    Checkbox::new("tc-bi-fn")
+                                                        .label("Filename")
+                                                        .checked(self.burnin_filename)
+                                                        .on_click(cx.listener(
+                                                            |this, checked: &bool, _, cx| {
+                                                                this.burnin_filename = *checked;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Checkbox::new("tc-bi-tc")
+                                                        .label("Timecode")
+                                                        .checked(self.burnin_timecode)
+                                                        .on_click(cx.listener(
+                                                            |this, checked: &bool, _, cx| {
+                                                                this.burnin_timecode = *checked;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Checkbox::new("tc-bi-fr")
+                                                        .label("Frame #")
+                                                        .checked(self.burnin_frame_number)
+                                                        .on_click(cx.listener(
+                                                            |this, checked: &bool, _, cx| {
+                                                                this.burnin_frame_number = *checked;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(field_label("Ver:", cx))
+                                                .child(
+                                                    div().w(px(64.)).child(
+                                                        Input::new(&self.burnin_version_input)
+                                                            .small(),
+                                                    ),
+                                                )
+                                                .children(
+                                                    BurnInPosition::ALL
+                                                        .into_iter()
+                                                        .enumerate()
+                                                        .map(|(i, pos)| {
+                                                            let b = Button::new(("tc-bipos", i))
+                                                                .label(pos.label())
+                                                                .xsmall()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.burnin_position = pos;
+                                                                        cx.notify();
+                                                                    },
+                                                                ));
+                                                            if self.burnin_position == pos {
+                                                                b.primary()
+                                                            } else {
+                                                                b.outline()
+                                                            }
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    // Slate row
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Checkbox::new("tc-slate")
+                                                    .label("Head Slate")
+                                                    .checked(self.slate_enabled)
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.slate_enabled = *checked;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .when(self.slate_enabled, |r| {
+                                                r.child(field_label("Secs:", cx))
+                                                    .child(
+                                                        div().w(px(44.)).child(
+                                                            Input::new(&self.slate_duration_input)
+                                                                .small(),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div().w(px(120.)).child(
+                                                            Input::new(&self.slate_show_input)
+                                                                .small(),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div().w(px(105.)).child(
+                                                            Input::new(&self.slate_shot_input)
+                                                                .small(),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div().w(px(95.)).child(
+                                                            Input::new(&self.slate_artist_input)
+                                                                .small(),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div().flex_1().min_w(px(120.)).child(
+                                                            Input::new(&self.slate_notes_input)
+                                                                .small(),
+                                                        ),
+                                                    )
+                                            }),
+                                    )
+                                    // Watermark row
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Checkbox::new("tc-wm")
+                                                    .label("Watermark")
+                                                    .checked(self.watermark_enabled)
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.watermark_enabled = *checked;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .when(self.watermark_enabled, |r| {
+                                                r.child(
+                                                    div().w(px(220.)).child(
+                                                        Input::new(&self.watermark_text_input)
+                                                            .small(),
+                                                    ),
+                                                )
+                                                .child(
+                                                    Button::new("tc-wm-logo")
+                                                        .label(if self.watermark_image.is_some() {
+                                                            "PNG Logo Set"
+                                                        } else {
+                                                            "PNG Logo..."
+                                                        })
+                                                        .outline()
+                                                        .xsmall()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.pick_watermark_logo(cx);
+                                                        })),
+                                                )
+                                                .when(self.watermark_image.is_some(), |el| {
+                                                    el.child(
+                                                        Button::new("tc-wm-clear-logo")
+                                                            .icon(IconName::X)
+                                                            .tooltip("Use text watermark instead")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.watermark_image = None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .children([15u8, 30, 50, 80].into_iter().enumerate().map(
+                                                    |(i, op)| {
+                                                        let b = Button::new(("tc-wmop", i))
+                                                            .label(format!("{op}%"))
+                                                            .xsmall()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.watermark_opacity_pct = op;
+                                                                    cx.notify();
+                                                                },
+                                                            ));
+                                                        if self.watermark_opacity_pct == op {
+                                                            b.primary()
+                                                        } else {
+                                                            b.outline()
+                                                        }
+                                                    },
+                                                ))
+                                                .children(
+                                                    WatermarkPosition::ALL
+                                                        .into_iter()
+                                                        .enumerate()
+                                                        .map(|(i, pos)| {
+                                                            let b = Button::new(("tc-wmpos", i))
+                                                                .label(pos.label())
+                                                                .xsmall()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.watermark_position =
+                                                                            pos;
+                                                                        cx.notify();
+                                                                    },
+                                                                ));
+                                                            if self.watermark_position == pos {
+                                                                b.primary()
+                                                            } else {
+                                                                b.outline()
+                                                            }
+                                                        }),
+                                                )
+                                            }),
+                                    ),
+                            )
+                        })
+                        // Collapsible Delivery Spec Validator
+                        .when(self.show_validator, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(field_label("Delivery Spec:", cx))
+                                            .children(self.delivery_specs.iter().enumerate().map(
+                                                |(i, sp)| {
+                                                    let b = Button::new(("tc-spec", i))
+                                                        .label(sp.name.clone())
+                                                        .xsmall()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.selected_spec_idx = i;
+                                                                cx.notify();
+                                                            },
+                                                        ));
+                                                    if self.selected_spec_idx == i {
+                                                        b.primary()
+                                                    } else {
+                                                        b.outline()
+                                                    }
+                                                },
+                                            ))
+                                            .child(
+                                                Button::new("tc-run-validate")
+                                                    .label("Validate Movie File...")
+                                                    .icon(IconName::ShieldCheck)
+                                                    .primary()
+                                                    .xsmall()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_and_validate_file(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .when_some(self.validation_report.as_ref(), |box_el, rep| {
+                                        box_el.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(status_badge(
+                                                    if rep.passed() {
+                                                        "SPEC PASSED"
+                                                    } else {
+                                                        "SPEC FAILED"
+                                                    },
+                                                    if rep.passed() {
+                                                        BadgeKind::Success
+                                                    } else {
+                                                        BadgeKind::Danger
+                                                    },
+                                                    cx,
+                                                ))
+                                                .children(rep.checks.iter().map(|c| {
+                                                    status_badge(
+                                                        format!(
+                                                            "{}: {} (exp {})",
+                                                            c.rule, c.actual, c.expected
+                                                        ),
+                                                        if c.passed {
+                                                            BadgeKind::Success
+                                                        } else {
+                                                            BadgeKind::Danger
+                                                        },
+                                                        cx,
+                                                    )
+                                                })),
+                                        )
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .px_3()

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -9,9 +10,12 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use td_core::config::{AppConfig, save_config};
+use td_core::presets::RenamerPreset;
 use td_core::renamer::{
     PlannedRename, RenameBatch, RenameConfig, RenameMode, RenameStatus, Separator, SortOrder,
-    execute_rename, plan_rename, preview_example, undo_rename,
+    execute_rename, load_rename_undo_history, plan_rename, preview_example,
+    save_rename_undo_history, undo_rename,
 };
 
 use crate::ui_helpers::{
@@ -20,6 +24,11 @@ use crate::ui_helpers::{
 };
 
 pub struct RenamerPanel {
+    config: Arc<Mutex<AppConfig>>,
+    presets: Vec<RenamerPreset>,
+    selected_preset: Option<String>,
+    preset_name_input: Entity<InputState>,
+
     source_dir: Option<PathBuf>,
     dest_dir: Option<PathBuf>,
     copy_to_dest: bool,
@@ -53,7 +62,14 @@ pub struct RenamerPanel {
 }
 
 impl RenamerPanel {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        config: Arc<Mutex<AppConfig>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let presets = config.lock().unwrap().presets.renamer.clone();
+        let preset_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Preset name..."));
         let new_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Base sequence name (e.g. shot010)")
@@ -83,6 +99,15 @@ impl RenamerPanel {
         });
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &preset_name_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_preset(window, cx);
+                }
+            },
+        ));
         for inp in [
             &new_name_input,
             &start_num_input,
@@ -100,6 +125,10 @@ impl RenamerPanel {
         }
 
         Self {
+            config,
+            presets,
+            selected_preset: None,
+            preset_name_input,
             source_dir: None,
             dest_dir: None,
             copy_to_dest: false,
@@ -119,10 +148,100 @@ impl RenamerPanel {
             ext_filter_input,
             plan: Vec::new(),
             plan_error: None,
-            undo_stack: Vec::new(),
+            undo_stack: load_rename_undo_history(),
             feedback: None,
             _subscriptions: subs,
         }
+    }
+
+    fn persist_presets(&self) {
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.presets.renamer = self.presets.clone();
+            let _ = save_config(&cfg);
+        }
+    }
+
+    fn apply_preset(
+        &mut self,
+        p: &RenamerPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_to_dest = p.copy_to_dest;
+        self.use_existing = p.use_existing;
+        self.use_regex = p.use_regex;
+        self.include_hidden = p.include_hidden;
+        self.separator = p.separator;
+        self.sort_order = p.sort_order;
+        let vals = [
+            (&self.new_name_input, p.new_name.clone()),
+            (&self.start_num_input, p.start_num.clone()),
+            (&self.step_input, p.step.clone()),
+            (&self.padding_input, p.padding.clone()),
+            (&self.prefix_input, p.prefix.clone()),
+            (&self.suffix_input, p.suffix.clone()),
+            (&self.find_input, p.find.clone()),
+            (&self.replace_input, p.replace.clone()),
+            (&self.ext_filter_input, p.extension_filter.clone()),
+        ];
+        for (entity, val) in vals {
+            entity.update(cx, |st, cx| st.set_value(val, window, cx));
+        }
+        self.selected_preset = Some(p.name.clone());
+        self.feedback = Some((format!("Applied renamer preset '{}'.", p.name), false));
+        self.refresh_plan(cx);
+    }
+
+    fn save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.preset_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.feedback = Some(("Enter a preset name first.".into(), true));
+            cx.notify();
+            return;
+        }
+        let preset = RenamerPreset {
+            name: name.clone(),
+            copy_to_dest: self.copy_to_dest,
+            use_existing: self.use_existing,
+            new_name: self.new_name_input.read(cx).value().to_string(),
+            start_num: self.start_num_input.read(cx).value().to_string(),
+            step: self.step_input.read(cx).value().to_string(),
+            padding: self.padding_input.read(cx).value().to_string(),
+            separator: self.separator,
+            prefix: self.prefix_input.read(cx).value().to_string(),
+            suffix: self.suffix_input.read(cx).value().to_string(),
+            find: self.find_input.read(cx).value().to_string(),
+            replace: self.replace_input.read(cx).value().to_string(),
+            use_regex: self.use_regex,
+            extension_filter: self.ext_filter_input.read(cx).value().to_string(),
+            include_hidden: self.include_hidden,
+            sort_order: self.sort_order,
+        };
+        if let Some(ex) = self
+            .presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&name))
+        {
+            *ex = preset;
+        } else {
+            self.presets.push(preset);
+        }
+        self.selected_preset = Some(name.clone());
+        self.preset_name_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.persist_presets();
+        self.feedback = Some((format!("Saved renamer preset '{name}'."), false));
+        cx.notify();
+    }
+
+    fn delete_selected_preset(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.selected_preset.take() else {
+            return;
+        };
+        self.presets.retain(|p| p.name != name);
+        self.persist_presets();
+        self.feedback = Some((format!("Deleted renamer preset '{name}'."), false));
+        cx.notify();
     }
 
     fn current_mode(&self, cx: &App) -> RenameMode {
@@ -238,6 +357,7 @@ impl RenamerPanel {
                 let verb = if batch.was_copy { "Copied" } else { "Renamed" };
                 if count > 0 {
                     self.undo_stack.push(batch);
+                    save_rename_undo_history(&self.undo_stack);
                 }
                 self.feedback = Some((format!("{verb} {count} file(s) successfully."), false));
                 self.refresh_plan(cx);
@@ -260,10 +380,12 @@ impl RenamerPanel {
         };
         match undo_rename(&batch) {
             Ok(count) => {
+                save_rename_undo_history(&self.undo_stack);
                 self.feedback = Some((format!("Undo complete: {action} ({count} file(s))."), false));
                 self.refresh_plan(cx);
             }
             Err(e) => {
+                self.undo_stack.push(batch);
                 self.feedback = Some((format!("Undo failed: {e}"), true));
                 cx.notify();
             }
@@ -308,11 +430,64 @@ impl Render for RenamerPanel {
                     this.refresh_plan(cx);
                 }
             }))
-            .child(panel_header(
-                "Sequence Renamer",
-                "Batch rename or copy image sequences with natural sorting, live dry-run preview, conflict checks, and undo.",
-                cx,
-            ))
+            .child(panel_header("Sequence Renamer", cx))
+            // Saved Presets Strip
+            .child(
+                section_card(cx)
+                    .py_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(field_label("Presets:", cx))
+                            .children(self.presets.clone().into_iter().enumerate().map(|(i, p)| {
+                                let active = self.selected_preset.as_deref() == Some(&p.name);
+                                let b = Button::new(("ren-preset", i))
+                                    .label(p.name.clone())
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_preset(&p, window, cx);
+                                    }));
+                                if active { b.primary() } else { b.outline() }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .ml_auto()
+                                    .child(
+                                        div()
+                                            .w(px(150.))
+                                            .child(Input::new(&self.preset_name_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("ren-save-preset")
+                                            .label("Save")
+                                            .icon(IconName::Save)
+                                            .outline()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_preset(window, cx);
+                                            })),
+                                    )
+                                    .when(self.selected_preset.is_some(), |el| {
+                                        el.child(
+                                            Button::new("ren-del-preset")
+                                                .icon(IconName::Trash)
+                                                .tooltip("Delete selected preset")
+                                                .ghost()
+                                                .xsmall()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.delete_selected_preset(cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
             // Main 2-column layout
             .child(
                 div()

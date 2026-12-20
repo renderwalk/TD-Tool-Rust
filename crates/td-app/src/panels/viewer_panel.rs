@@ -10,23 +10,28 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::{Frame, RgbaImage};
 
-use td_core::config::AppConfig;
+use td_core::color_engine::{ChannelView, ColorViewTransform, CubeLut, GradeSettings};
+use td_core::config::{AppConfig, save_config};
+use td_core::presets::ViewerPreset;
+use td_core::scopes::{PixelSample, ScopeImage, compute_viewer_scopes, sample_pixel};
 use td_core::viewer::{
-    DecodedFrame, FPS_PRESETS, MediaInfo, MediaKind, PreviewScale, StreamEvent,
-    decode_single_frame, format_timecode, open_media, resolve_ffmpeg_path, send_stream_event,
-    stream_video_frames,
+    CompareMode, DecodedFrame, FPS_PRESETS, MediaInfo, MediaKind, PreviewScale, StreamEvent,
+    composite_ab_bgra, decode_single_frame_with_layer, format_timecode, open_media,
+    resolve_ffmpeg_path, send_stream_event, stream_video_frames,
 };
 
 use crate::ui_helpers::{
-    BadgeKind, feedback_banner, field_label, panel_header, section_card, status_badge,
+    BadgeKind, feedback_banner, field_label, panel_header, section_card, section_title,
+    status_badge,
 };
 
-const MAX_CACHED_FRAMES: usize = 96;
+const MAX_RAM_CACHED_FRAMES: usize = 240;
 const ZOOM_LEVELS: &[u16] = &[200, 150, 100, 75, 50, 25];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,11 +40,38 @@ enum ViewerZoom {
     Percent(u16),
 }
 
+struct ScopeRenderImages {
+    histogram: Arc<RenderImage>,
+    waveform: Arc<RenderImage>,
+    vectorscope: Arc<RenderImage>,
+}
+
+fn scope_to_render_image(scope: ScopeImage) -> Option<Arc<RenderImage>> {
+    let rgba = RgbaImage::from_raw(scope.width, scope.height, scope.bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(rgba)])))
+}
+
 pub struct ViewerPanel {
     config: Arc<Mutex<AppConfig>>,
     focus_handle: FocusHandle,
+    presets: Vec<ViewerPreset>,
+    selected_preset: Option<String>,
+    preset_name_input: Entity<InputState>,
 
+    // Primary A media & optional B comparison media
     media: Option<MediaInfo>,
+    media_b: Option<MediaInfo>,
+    selected_exr_layer: Option<String>,
+    compare_mode: CompareMode,
+    wipe_x: f32,
+    is_dragging_wipe: bool,
+    diff_gain: f32,
+
+    // Color management, exposure, gamma, channel isolation & .cube LUT
+    grade: GradeSettings,
+    loaded_lut: Option<Arc<CubeLut>>,
+
+    // Playback & transport state
     current_frame: usize,
     pub is_playing: bool,
     loop_playback: bool,
@@ -48,12 +80,30 @@ pub struct ViewerPanel {
     playback_fps: f64,
     fps_input: Entity<InputState>,
 
-    // Bounded LRU GPU RenderImage cache + drop queue to free VRAM safely
+    // RAM-cached raw frames (A & B) + graded GPU RenderImage cache
+    raw_cache_a: HashMap<usize, Arc<DecodedFrame>>,
+    raw_order_a: VecDeque<usize>,
+    raw_cache_b: HashMap<usize, Arc<DecodedFrame>>,
+    raw_order_b: VecDeque<usize>,
     frame_cache: HashMap<usize, Arc<RenderImage>>,
     cache_order: VecDeque<usize>,
     pending_drops: Vec<Arc<RenderImage>>,
+
+    // Active displayed frame state (for Pixel Inspector & Scopes)
     current_image: Option<Arc<RenderImage>>,
+    current_display_dims: (u32, u32),
+    current_display_bgra: Option<Vec<u8>>,
+    current_raw_a: Option<Arc<DecodedFrame>>,
     is_loading_frame: bool,
+
+    // Live Scopes & Pixel Inspector
+    show_scopes: bool,
+    scopes_images: Option<ScopeRenderImages>,
+    hovered_pixel: Option<PixelSample>,
+
+    // Background RAM pre-cache worker
+    is_precaching: bool,
+    precache_cancel: Option<Arc<AtomicBool>>,
 
     // Playback & decode cancellation generations
     playback_cancel: Option<Arc<AtomicBool>>,
@@ -77,13 +127,16 @@ impl ViewerPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let presets = config.lock().unwrap().presets.viewer.clone();
+        let preset_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Viewer preset name..."));
         let fps_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("24")
                 .default_value("24")
         });
 
-        let sub = cx.subscribe_in(
+        let sub1 = cx.subscribe_in(
             &fps_input,
             window,
             |this, _, event: &InputEvent, _, cx| {
@@ -92,11 +145,31 @@ impl ViewerPanel {
                 }
             },
         );
+        let sub2 = cx.subscribe_in(
+            &preset_name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_preset(window, cx);
+                }
+            },
+        );
 
         Self {
             config,
             focus_handle,
+            presets,
+            selected_preset: None,
+            preset_name_input,
             media: None,
+            media_b: None,
+            selected_exr_layer: None,
+            compare_mode: CompareMode::Off,
+            wipe_x: 0.5,
+            is_dragging_wipe: false,
+            diff_gain: 4.0,
+            grade: GradeSettings::default(),
+            loaded_lut: None,
             current_frame: 0,
             is_playing: false,
             loop_playback: true,
@@ -104,11 +177,23 @@ impl ViewerPanel {
             zoom: ViewerZoom::Fit,
             playback_fps: 24.0,
             fps_input,
+            raw_cache_a: HashMap::new(),
+            raw_order_a: VecDeque::new(),
+            raw_cache_b: HashMap::new(),
+            raw_order_b: VecDeque::new(),
             frame_cache: HashMap::new(),
             cache_order: VecDeque::new(),
             pending_drops: Vec::new(),
             current_image: None,
+            current_display_dims: (0, 0),
+            current_display_bgra: None,
+            current_raw_a: None,
             is_loading_frame: false,
+            show_scopes: false,
+            scopes_images: None,
+            hovered_pixel: None,
+            is_precaching: false,
+            precache_cancel: None,
             playback_cancel: None,
             seek_generation: 0,
             scrub_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -117,8 +202,72 @@ impl ViewerPanel {
             pan_offset: Point::default(),
             pan_drag_start: None,
             feedback: None,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub1, sub2],
         }
+    }
+
+    fn persist_presets(&self) {
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.presets.viewer = self.presets.clone();
+            let _ = save_config(&cfg);
+        }
+    }
+
+    fn apply_preset(&mut self, p: &ViewerPreset, window: &mut Window, cx: &mut Context<Self>) {
+        self.loop_playback = p.loop_playback;
+        self.grade.exposure_ev = p.exposure_ev;
+        self.grade.gamma = p.gamma;
+        self.grade.transform = p.color_transform;
+        self.set_fps(p.fps, window, cx);
+        self.set_preview_scale(p.preview_scale, cx);
+        self.invalidate_graded_cache();
+        self.refresh_current_display();
+        self.selected_preset = Some(p.name.clone());
+        self.feedback = Some((format!("Applied viewer preset '{}'.", p.name), false));
+        cx.notify();
+    }
+
+    fn save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.preset_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.feedback = Some(("Enter a preset name first.".into(), true));
+            cx.notify();
+            return;
+        }
+        let preset = ViewerPreset {
+            name: name.clone(),
+            fps: self.playback_fps,
+            loop_playback: self.loop_playback,
+            preview_scale: self.preview_scale,
+            exposure_ev: self.grade.exposure_ev,
+            gamma: self.grade.gamma,
+            color_transform: self.grade.transform,
+        };
+        if let Some(ex) = self
+            .presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&name))
+        {
+            *ex = preset;
+        } else {
+            self.presets.push(preset);
+        }
+        self.selected_preset = Some(name.clone());
+        self.preset_name_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.persist_presets();
+        self.feedback = Some((format!("Saved viewer preset '{name}'."), false));
+        cx.notify();
+    }
+
+    fn delete_selected_preset(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.selected_preset.take() else {
+            return;
+        };
+        self.presets.retain(|p| p.name != name);
+        self.persist_presets();
+        self.feedback = Some((format!("Deleted viewer preset '{name}'."), false));
+        cx.notify();
     }
 
     fn ffmpeg_hint(&self) -> Option<PathBuf> {
@@ -135,27 +284,94 @@ impl ViewerPanel {
         }
     }
 
-    fn clear_cache(&mut self) {
+    fn stop_precaching(&mut self) {
+        self.is_precaching = false;
+        if let Some(flag) = self.precache_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn invalidate_graded_cache(&mut self) {
         for (_, img) in self.frame_cache.drain() {
             self.pending_drops.push(img);
         }
         self.cache_order.clear();
-        if let Some(cur) = self.current_image.take() {
-            self.pending_drops.push(cur);
+    }
+
+    fn clear_scopes_images(&mut self) {
+        if let Some(sc) = self.scopes_images.take() {
+            self.pending_drops.push(sc.histogram);
+            self.pending_drops.push(sc.waveform);
+            self.pending_drops.push(sc.vectorscope);
         }
     }
 
-    fn cache_decoded_frame(&mut self, decoded: DecodedFrame) -> Option<Arc<RenderImage>> {
-        let idx = decoded.index;
-        let rgba = RgbaImage::from_raw(decoded.width, decoded.height, decoded.bgra)?;
-        let render_img = Arc::new(RenderImage::new(vec![Frame::new(rgba)]));
+    fn clear_cache(&mut self) {
+        self.stop_precaching();
+        self.invalidate_graded_cache();
+        self.raw_cache_a.clear();
+        self.raw_order_a.clear();
+        if let Some(cur) = self.current_image.take() {
+            self.pending_drops.push(cur);
+        }
+        self.current_display_bgra = None;
+        self.current_raw_a = None;
+        self.current_display_dims = (0, 0);
+        self.hovered_pixel = None;
+        self.clear_scopes_images();
+    }
 
-        if let Some(prev) = self.frame_cache.insert(idx, render_img.clone()) {
+    fn clear_cache_b(&mut self) {
+        self.raw_cache_b.clear();
+        self.raw_order_b.clear();
+    }
+
+    fn store_raw_a(&mut self, frame: Arc<DecodedFrame>) {
+        let idx = frame.index;
+        if self.raw_cache_a.insert(idx, frame).is_none() {
+            self.raw_order_a.push_back(idx);
+            while self.raw_cache_a.len() > MAX_RAM_CACHED_FRAMES {
+                let cur = self.current_frame;
+                let victim_pos = self
+                    .raw_order_a
+                    .iter()
+                    .position(|&k| k != cur && k != idx && k < cur)
+                    .or_else(|| {
+                        self.raw_order_a
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &k)| k != cur && k != idx)
+                            .max_by_key(|&(_, &k)| k.abs_diff(cur))
+                            .map(|(pos, _)| pos)
+                    });
+                let Some(pos) = victim_pos else {
+                    break;
+                };
+                if let Some(evict_idx) = self.raw_order_a.remove(pos) {
+                    self.raw_cache_a.remove(&evict_idx);
+                }
+            }
+        }
+    }
+
+    fn store_raw_b(&mut self, frame: Arc<DecodedFrame>) {
+        let idx = frame.index;
+        if self.raw_cache_b.insert(idx, frame).is_none() {
+            self.raw_order_b.push_back(idx);
+            while self.raw_cache_b.len() > 96 {
+                if let Some(evict_idx) = self.raw_order_b.pop_front() {
+                    self.raw_cache_b.remove(&evict_idx);
+                }
+            }
+        }
+    }
+
+    fn store_gpu_image(&mut self, idx: usize, render_img: Arc<RenderImage>) {
+        if let Some(prev) = self.frame_cache.insert(idx, render_img) {
             self.pending_drops.push(prev);
         } else {
             self.cache_order.push_back(idx);
-            // Evict frames behind the playhead first so upcoming lookahead frames are never dropped
-            while self.frame_cache.len() > MAX_CACHED_FRAMES {
+            while self.frame_cache.len() > MAX_RAM_CACHED_FRAMES {
                 let cur = self.current_frame;
                 let victim_pos = self
                     .cache_order
@@ -179,6 +395,108 @@ impl ViewerPanel {
                 }
             }
         }
+    }
+
+    fn build_graded_composite(
+        &self,
+        raw_a: &DecodedFrame,
+        raw_b: Option<&DecodedFrame>,
+    ) -> (u32, u32, Vec<u8>) {
+        let lut = self.loaded_lut.as_deref();
+        let a_bgra = raw_a.render_graded_bgra(&self.grade, lut);
+        if self.compare_mode != CompareMode::Off
+            && let Some(rb) = raw_b
+        {
+            let b_bgra = rb.render_graded_bgra(&self.grade, lut);
+            composite_ab_bgra(
+                &a_bgra,
+                raw_a.width,
+                raw_a.height,
+                &b_bgra,
+                rb.width,
+                rb.height,
+                self.compare_mode,
+                self.wipe_x,
+                self.diff_gain,
+            )
+        } else {
+            (raw_a.width, raw_a.height, a_bgra)
+        }
+    }
+
+    fn update_scopes_from_current(&mut self) {
+        if !self.show_scopes {
+            return;
+        }
+        let Some(bgra) = &self.current_display_bgra else {
+            return;
+        };
+        let (w, h) = self.current_display_dims;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let scopes = compute_viewer_scopes(bgra, w, h);
+        self.clear_scopes_images();
+        if let (Some(h_img), Some(w_img), Some(v_img)) = (
+            scope_to_render_image(scopes.histogram),
+            scope_to_render_image(scopes.waveform),
+            scope_to_render_image(scopes.vectorscope),
+        ) {
+            self.scopes_images = Some(ScopeRenderImages {
+                histogram: h_img,
+                waveform: w_img,
+                vectorscope: v_img,
+            });
+        }
+    }
+
+    /// Re-grade & re-composite the active frame from RAM immediately (zero disk I/O!).
+    fn refresh_current_display(&mut self) {
+        let cur = self.current_frame;
+        let Some(raw_a) = self.raw_cache_a.get(&cur).cloned() else {
+            return;
+        };
+        let b_idx = self
+            .media_b
+            .as_ref()
+            .map(|mb| cur.min(mb.frame_count.saturating_sub(1)));
+        let raw_b = b_idx.and_then(|i| self.raw_cache_b.get(&i).cloned());
+
+        let (dw, dh, bgra) = self.build_graded_composite(&raw_a, raw_b.as_deref());
+        let Some(rgba) = RgbaImage::from_raw(dw, dh, bgra.clone()) else {
+            return;
+        };
+        let render_img = Arc::new(RenderImage::new(vec![Frame::new(rgba)]));
+        self.store_gpu_image(cur, render_img.clone());
+        self.current_image = Some(render_img);
+        self.current_display_dims = (dw, dh);
+        self.current_display_bgra = Some(bgra);
+        self.current_raw_a = Some(raw_a);
+        self.update_scopes_from_current();
+    }
+
+    fn cache_decoded_frame(&mut self, decoded: DecodedFrame) -> Option<Arc<RenderImage>> {
+        let idx = decoded.index;
+        let arc_raw = Arc::new(decoded);
+        self.store_raw_a(arc_raw.clone());
+
+        let b_idx = self
+            .media_b
+            .as_ref()
+            .map(|mb| idx.min(mb.frame_count.saturating_sub(1)));
+        let raw_b = b_idx.and_then(|i| self.raw_cache_b.get(&i).cloned());
+
+        let (dw, dh, bgra) = self.build_graded_composite(&arc_raw, raw_b.as_deref());
+        let rgba = RgbaImage::from_raw(dw, dh, bgra.clone())?;
+        let render_img = Arc::new(RenderImage::new(vec![Frame::new(rgba)]));
+        self.store_gpu_image(idx, render_img.clone());
+
+        if idx == self.current_frame {
+            self.current_display_dims = (dw, dh);
+            self.current_display_bgra = Some(bgra);
+            self.current_raw_a = Some(arc_raw);
+            self.update_scopes_from_current();
+        }
         Some(render_img)
     }
 
@@ -198,6 +516,7 @@ impl ViewerPanel {
         self.current_frame = 0;
         self.pan_offset = Point::default();
         self.pan_drag_start = None;
+        self.selected_exr_layer = None;
         self.feedback = None;
 
         let default_fps = self.playback_fps;
@@ -227,6 +546,19 @@ impl ViewerPanel {
                                         this.fps_input.update(cx, |st, cx| {
                                             st.set_value(fps_text, window, cx);
                                         });
+                                        // Auto-select default EXR layer & ACES Filmic view transform for linear EXRs
+                                        if info.is_exr {
+                                            this.selected_exr_layer = info
+                                                .exr_layers
+                                                .first()
+                                                .map(|l| l.name.clone());
+                                            if this.grade.transform == ColorViewTransform::Bypass {
+                                                this.grade.transform =
+                                                    ColorViewTransform::AcesFilmic;
+                                            }
+                                        } else {
+                                            this.selected_exr_layer = None;
+                                        }
                                         this.media = Some(info);
                                         this.current_frame = 0;
                                         this.feedback = None;
@@ -239,6 +571,57 @@ impl ViewerPanel {
                                     }
                                 }
                             });
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_path_b(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.stop_playback();
+        self.clear_cache_b();
+        let default_fps = self.playback_fps;
+        let ffmpeg_hint = self.ffmpeg_hint();
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = open_media(&path, default_fps, ffmpeg_hint.as_deref());
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        let _ = this.update(cx, |this, cx| match res {
+                            Ok(info) => {
+                                let title = info.title.clone();
+                                this.media_b = Some(info);
+                                if this.compare_mode == CompareMode::Off {
+                                    this.compare_mode = CompareMode::Wipe;
+                                    this.wipe_x = 0.5;
+                                }
+                                this.invalidate_graded_cache();
+                                this.feedback = Some((
+                                    format!("Loaded B compare source '{title}' (drag canvas to wipe)."),
+                                    false,
+                                ));
+                                let cur = this.current_frame;
+                                this.seek_to_frame(cur, cx);
+                            }
+                            Err(e) => {
+                                this.feedback = Some((format!("B load error: {e}"), true));
+                                cx.notify();
+                            }
                         });
                         break;
                     }
@@ -276,6 +659,25 @@ impl ViewerPanel {
         .detach();
     }
 
+    fn pick_b_source(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open B Comparison Media (Video, Frame, or Sequence Folder)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.open_path_b(path, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     fn pick_sequence_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -298,6 +700,235 @@ impl ViewerPanel {
         .detach();
     }
 
+    fn pick_cube_lut(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Load .cube 1D / 3D LUT File".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| match CubeLut::from_file(&path) {
+                    Ok(lut) => {
+                        let label = format!("{} ({})", lut.title, lut.size_label());
+                        this.loaded_lut = Some(Arc::new(lut));
+                        this.grade.lut_enabled = true;
+                        this.invalidate_graded_cache();
+                        this.refresh_current_display();
+                        this.feedback = Some((format!("Loaded LUT: {label}"), false));
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.feedback = Some((e.to_string(), true));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_exr_layer(&mut self, layer: String, cx: &mut Context<Self>) {
+        if self.selected_exr_layer.as_deref() == Some(&layer) {
+            return;
+        }
+        self.stop_playback();
+        self.selected_exr_layer = Some(layer);
+        self.clear_cache();
+        let cur = self.current_frame;
+        self.seek_to_frame(cur, cx);
+    }
+
+    fn set_color_transform(&mut self, transform: ColorViewTransform, cx: &mut Context<Self>) {
+        if self.grade.transform == transform {
+            return;
+        }
+        self.grade.transform = transform;
+        self.invalidate_graded_cache();
+        self.refresh_current_display();
+        cx.notify();
+    }
+
+    fn adjust_exposure(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.grade.exposure_ev = (self.grade.exposure_ev + delta).clamp(-6.0, 6.0);
+        // Snap near zero cleanly
+        if self.grade.exposure_ev.abs() < 0.05 {
+            self.grade.exposure_ev = 0.0;
+        }
+        self.invalidate_graded_cache();
+        self.refresh_current_display();
+        cx.notify();
+    }
+
+    fn reset_exposure(&mut self, cx: &mut Context<Self>) {
+        self.grade.exposure_ev = 0.0;
+        self.invalidate_graded_cache();
+        self.refresh_current_display();
+        cx.notify();
+    }
+
+    fn adjust_gamma(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.grade.gamma = ((self.grade.gamma + delta) * 10.0).round() / 10.0;
+        self.grade.gamma = self.grade.gamma.clamp(0.2, 4.0);
+        self.invalidate_graded_cache();
+        self.refresh_current_display();
+        cx.notify();
+    }
+
+    fn reset_gamma(&mut self, cx: &mut Context<Self>) {
+        self.grade.gamma = 1.0;
+        self.invalidate_graded_cache();
+        self.refresh_current_display();
+        cx.notify();
+    }
+
+    fn set_channel(&mut self, ch: ChannelView, cx: &mut Context<Self>) {
+        if self.grade.channel == ch {
+            return;
+        }
+        self.grade.channel = ch;
+        self.invalidate_graded_cache();
+        self.refresh_current_display();
+        cx.notify();
+    }
+
+    fn set_compare_mode(&mut self, mode: CompareMode, cx: &mut Context<Self>) {
+        if self.compare_mode == mode {
+            return;
+        }
+        self.compare_mode = mode;
+        self.invalidate_graded_cache();
+        let cur = self.current_frame;
+        if mode != CompareMode::Off && self.media_b.is_some() {
+            let b_idx = self
+                .media_b
+                .as_ref()
+                .map(|mb| cur.min(mb.frame_count.saturating_sub(1)))
+                .unwrap_or(0);
+            if !self.raw_cache_b.contains_key(&b_idx) {
+                self.seek_to_frame(cur, cx);
+                return;
+            }
+        }
+        self.refresh_current_display();
+        cx.notify();
+    }
+
+    fn toggle_scopes(&mut self, cx: &mut Context<Self>) {
+        self.show_scopes = !self.show_scopes;
+        if self.show_scopes {
+            self.update_scopes_from_current();
+        } else {
+            self.clear_scopes_images();
+        }
+        cx.notify();
+    }
+
+    /// Background RAM Pre-Cache of up to `MAX_RAM_CACHED_FRAMES` for silky-smooth real-time playback.
+    fn toggle_ram_precache(&mut self, cx: &mut Context<Self>) {
+        if self.is_precaching {
+            self.stop_precaching();
+            cx.notify();
+            return;
+        }
+        let Some(media) = self.media.clone() else {
+            return;
+        };
+        if media.frame_count <= 1 {
+            return;
+        }
+
+        self.is_precaching = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.precache_cancel = Some(cancel.clone());
+        let scale = self.preview_scale;
+        let layer = self.selected_exr_layer.clone();
+        let ffmpeg_hint = self.ffmpeg_hint();
+        let start_idx = self.current_frame;
+        let target_count = media.frame_count.min(MAX_RAM_CACHED_FRAMES);
+        let already_cached: std::collections::HashSet<usize> =
+            self.raw_cache_a.keys().copied().collect();
+
+        let (tx, rx) = mpsc::sync_channel::<DecodedFrame>(8);
+        let cancel_worker = cancel.clone();
+
+        std::thread::spawn(move || {
+            let mut order = Vec::with_capacity(target_count);
+            for offset in 0..target_count {
+                let idx = (start_idx + offset) % media.frame_count;
+                if !already_cached.contains(&idx) {
+                    order.push(idx);
+                }
+            }
+            for idx in order {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(frame) = decode_single_frame_with_layer(
+                    &media,
+                    idx,
+                    scale,
+                    layer.as_deref(),
+                    ffmpeg_hint.as_deref(),
+                ) && tx.send(frame).is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut batch = Vec::new();
+                let mut disconnected = false;
+                for _ in 0..4 {
+                    match rx.try_recv() {
+                        Ok(f) => batch.push(f),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if !batch.is_empty() || disconnected {
+                    let res = this.update(cx, |this, cx| {
+                        for frame in batch {
+                            let _ = this.cache_decoded_frame(frame);
+                        }
+                        if disconnected {
+                            this.is_precaching = false;
+                            this.precache_cancel = None;
+                            this.feedback = Some((
+                                format!(
+                                    "RAM pre-cache complete ({} frames ready for real-time playback).",
+                                    this.raw_cache_a.len()
+                                ),
+                                false,
+                            ));
+                        }
+                        cx.notify();
+                    });
+                    if res.is_err() || disconnected {
+                        break;
+                    }
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+        })
+        .detach();
+
+        cx.notify();
+    }
+
     fn seek_to_frame(&mut self, target: usize, cx: &mut Context<Self>) {
         let Some(media) = self.media.clone() else {
             return;
@@ -305,8 +936,16 @@ impl ViewerPanel {
         let clamped = target.min(media.frame_count.saturating_sub(1));
         self.current_frame = clamped;
 
-        if let Some(cached) = self.frame_cache.get(&clamped).cloned() {
-            self.current_image = Some(cached);
+        let need_b = self.compare_mode != CompareMode::Off && self.media_b.is_some();
+        let b_idx = self
+            .media_b
+            .as_ref()
+            .map(|mb| clamped.min(mb.frame_count.saturating_sub(1)));
+        let have_b = !need_b
+            || b_idx.is_some_and(|i| self.raw_cache_b.contains_key(&i));
+
+        if self.raw_cache_a.contains_key(&clamped) && have_b {
+            self.refresh_current_display();
             self.is_loading_frame = false;
             cx.notify();
             return;
@@ -315,30 +954,58 @@ impl ViewerPanel {
         self.seek_generation = self.seek_generation.wrapping_add(1);
         let generation = self.seek_generation;
         let scale = self.preview_scale;
+        let layer = self.selected_exr_layer.clone();
         let ffmpeg_hint = self.ffmpeg_hint();
+        let media_b = if need_b && !have_b {
+            self.media_b.clone()
+        } else {
+            None
+        };
+        let have_a = self.raw_cache_a.contains_key(&clamped);
         self.is_loading_frame = true;
         cx.notify();
 
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let res = decode_single_frame(&media, clamped, scale, ffmpeg_hint.as_deref());
-            let _ = tx.send(res);
+            let res_a = if have_a {
+                Ok(None)
+            } else {
+                decode_single_frame_with_layer(
+                    &media,
+                    clamped,
+                    scale,
+                    layer.as_deref(),
+                    ffmpeg_hint.as_deref(),
+                )
+                .map(Some)
+            };
+            let res_b = media_b.and_then(|mb| {
+                let bi = clamped.min(mb.frame_count.saturating_sub(1));
+                decode_single_frame_with_layer(&mb, bi, scale, None, ffmpeg_hint.as_deref()).ok()
+            });
+            let _ = tx.send((res_a, res_b));
         });
 
         cx.spawn(async move |this, cx| {
             loop {
                 match rx.try_recv() {
-                    Ok(res) => {
+                    Ok((res_a, res_b)) => {
                         let _ = this.update(cx, |this, cx| {
                             if this.seek_generation != generation {
                                 return;
                             }
                             this.is_loading_frame = false;
-                            match res {
-                                Ok(decoded) => {
-                                    if let Some(img) = this.cache_decoded_frame(decoded) {
-                                        this.current_image = Some(img);
-                                    }
+                            if let Some(fb) = res_b {
+                                this.store_raw_b(Arc::new(fb));
+                            }
+                            match res_a {
+                                Ok(Some(decoded)) => {
+                                    this.store_raw_a(Arc::new(decoded));
+                                    this.refresh_current_display();
+                                    this.feedback = None;
+                                }
+                                Ok(None) => {
+                                    this.refresh_current_display();
                                     this.feedback = None;
                                 }
                                 Err(e) => {
@@ -414,6 +1081,8 @@ impl ViewerPanel {
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
         if self.is_playing {
             self.stop_playback();
+            // Refresh pixel inspector / scopes cleanly on pause
+            self.refresh_current_display();
             cx.notify();
             return;
         }
@@ -424,7 +1093,6 @@ impl ViewerPanel {
             return;
         }
 
-        // If parked on the final frame, restart from beginning automatically
         if self.current_frame >= media.frame_count - 1 {
             self.current_frame = 0;
         }
@@ -436,14 +1104,16 @@ impl ViewerPanel {
 
         let start_frame = self.current_frame;
         let scale = self.preview_scale;
+        let layer = self.selected_exr_layer.clone();
         let ffmpeg_hint = self.ffmpeg_hint();
-        // Bounded channel keeps natural backpressure (~12 frames ahead) and prevents cache thrashing
         let (tx, rx) = mpsc::sync_channel::<StreamEvent>(12);
 
-        // Spawn background producer (streaming FFmpeg for videos, sequential decode for sequences)
         let producer_media = media.clone();
         let producer_cancel = cancel.clone();
         let producer_loop = self.loop_playback;
+        let cached_indices: std::collections::HashSet<usize> =
+            self.raw_cache_a.keys().copied().collect();
+
         std::thread::spawn(move || match &producer_media.kind {
             MediaKind::Video { .. } => {
                 let mut from = start_frame;
@@ -482,7 +1152,18 @@ impl ViewerPanel {
                             break;
                         }
                     }
-                    match decode_single_frame(&producer_media, idx, scale, None) {
+                    if cached_indices.contains(&idx) {
+                        idx += 1;
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    match decode_single_frame_with_layer(
+                        &producer_media,
+                        idx,
+                        scale,
+                        layer.as_deref(),
+                        None,
+                    ) {
                         Ok(frame) => {
                             if !send_stream_event(
                                 &tx,
@@ -525,7 +1206,6 @@ impl ViewerPanel {
                         return None;
                     }
 
-                    // Pull frames only up to a healthy lookahead window (~16 frames ahead of playhead)
                     let mut budget = 16usize.saturating_sub(this.frames_buffered_ahead());
                     if !this.frame_cache.contains_key(&this.current_frame) {
                         budget = budget.max(4);
@@ -585,12 +1265,19 @@ impl ViewerPanel {
 
                         match next_idx {
                             Some(n) => {
+                                // Use GPU cache if ready, else grade on-the-fly from RAM cache
                                 if let Some(img) = this.frame_cache.get(&n).cloned() {
                                     this.current_frame = n;
                                     this.current_image = Some(img);
+                                    if this.show_scopes && n.is_multiple_of(3) {
+                                        this.refresh_current_display();
+                                    }
+                                    advanced = true;
+                                } else if this.raw_cache_a.contains_key(&n) {
+                                    this.current_frame = n;
+                                    this.refresh_current_display();
                                     advanced = true;
                                 } else if producer_done {
-                                    // Stream reached real EOF slightly before estimated frame count
                                     if let Some(media) = &mut this.media {
                                         media.frame_count = this.current_frame + 1;
                                     }
@@ -598,6 +1285,9 @@ impl ViewerPanel {
                                         this.current_frame = 0;
                                         if let Some(img) = this.frame_cache.get(&0).cloned() {
                                             this.current_image = Some(img);
+                                            advanced = true;
+                                        } else if this.raw_cache_a.contains_key(&0) {
+                                            this.refresh_current_display();
                                             advanced = true;
                                         }
                                     } else {
@@ -676,6 +1366,7 @@ impl ViewerPanel {
         self.stop_playback();
         self.preview_scale = scale;
         self.clear_cache();
+        self.clear_cache_b();
         let cur = self.current_frame;
         self.seek_to_frame(cur, cx);
         if was_playing {
@@ -690,17 +1381,25 @@ impl ViewerPanel {
         cx.notify();
     }
 
-    /// Compute the current Fit-to-Window zoom percentage from measured viewport bounds and native media size.
     fn compute_fit_percent(&self) -> Option<u32> {
-        let media = self.media.as_ref()?;
+        let (img_w, img_h) = self.displayed_media_dims()?;
         let bounds = self.viewport_bounds.get();
         let vp_w: f32 = bounds.size.width.into();
         let vp_h: f32 = bounds.size.height.into();
-        if vp_w <= 1.0 || vp_h <= 1.0 || media.width == 0 || media.height == 0 {
+        if vp_w <= 1.0 || vp_h <= 1.0 || img_w == 0 || img_h == 0 {
             return None;
         }
-        let scale = (vp_w / media.width as f32).min(vp_h / media.height as f32);
+        let scale = (vp_w / img_w as f32).min(vp_h / img_h as f32);
         Some((scale * 100.0).round().max(1.0) as u32)
+    }
+
+    fn displayed_media_dims(&self) -> Option<(u32, u32)> {
+        let media = self.media.as_ref()?;
+        if self.compare_mode == CompareMode::SideBySide && self.media_b.is_some() {
+            Some((media.width * 2, media.height))
+        } else {
+            Some((media.width, media.height))
+        }
     }
 
     fn zoom_menu_label(&self) -> String {
@@ -710,6 +1409,84 @@ impl ViewerPanel {
                 None => "Zoom: Fit".into(),
             },
             ViewerZoom::Percent(pct) => format!("Zoom: {pct}%"),
+        }
+    }
+
+    /// Map a window cursor position inside `#viewer-canvas` into exact `(x, y)` coordinates
+    /// of the displayed frame buffer, accounting for Fit letterboxing or explicit Zoom + Pan.
+    fn map_cursor_to_image_xy(&self, pos: Point<Pixels>) -> Option<(u32, u32)> {
+        let (disp_w, disp_h) = self.current_display_dims;
+        if disp_w == 0 || disp_h == 0 {
+            return None;
+        }
+        let bounds = self.viewport_bounds.get();
+        let vp_w: f32 = bounds.size.width.into();
+        let vp_h: f32 = bounds.size.height.into();
+        if vp_w <= 1.0 || vp_h <= 1.0 {
+            return None;
+        }
+
+        let rel_x: f32 = (pos.x - bounds.origin.x).into();
+        let rel_y: f32 = (pos.y - bounds.origin.y).into();
+
+        let (draw_w, draw_h, off_x, off_y) = match self.zoom {
+            ViewerZoom::Fit => {
+                let scale = (vp_w / disp_w as f32).min(vp_h / disp_h as f32);
+                let dw = disp_w as f32 * scale;
+                let dh = disp_h as f32 * scale;
+                (dw, dh, (vp_w - dw) * 0.5, (vp_h - dh) * 0.5)
+            }
+            ViewerZoom::Percent(pct) => {
+                let (nat_w, nat_h) = self.displayed_media_dims().unwrap_or((disp_w, disp_h));
+                let factor = pct as f32 / 100.0;
+                let dw = nat_w as f32 * factor;
+                let dh = nat_h as f32 * factor;
+                let pan_x: f32 = self.pan_offset.x.into();
+                let pan_y: f32 = self.pan_offset.y.into();
+                (dw, dh, (vp_w - dw) * 0.5 + pan_x, (vp_h - dh) * 0.5 + pan_y)
+            }
+        };
+
+        let u = (rel_x - off_x) / draw_w.max(1.0);
+        let v = (rel_y - off_y) / draw_h.max(1.0);
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        let px_x = ((u * disp_w as f32).floor() as u32).min(disp_w - 1);
+        let px_y = ((v * disp_h as f32).floor() as u32).min(disp_h - 1);
+        Some((px_x, px_y))
+    }
+
+    fn update_pixel_inspector(&mut self, pos: Point<Pixels>) {
+        let Some((px_x, px_y)) = self.map_cursor_to_image_xy(pos) else {
+            self.hovered_pixel = None;
+            return;
+        };
+        let Some(bgra) = &self.current_display_bgra else {
+            self.hovered_pixel = None;
+            return;
+        };
+        let (dw, dh) = self.current_display_dims;
+        let src_f32 = self
+            .current_raw_a
+            .as_ref()
+            .filter(|r| r.width == dw && r.height == dh)
+            .and_then(|r| r.rgba_f32.as_deref());
+        self.hovered_pixel = sample_pixel(bgra, src_f32, dw, dh, px_x, px_y);
+    }
+
+    fn update_wipe_from_cursor(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let bounds = self.viewport_bounds.get();
+        let vp_w: f32 = bounds.size.width.into();
+        if vp_w <= 1.0 {
+            return;
+        }
+        let rel_x: f32 = (pos.x - bounds.origin.x).into();
+        let new_x = (rel_x / vp_w).clamp(0.02, 0.98);
+        if (new_x - self.wipe_x).abs() > 0.002 {
+            self.wipe_x = new_x;
+            self.refresh_current_display();
+            cx.notify();
         }
     }
 
@@ -757,10 +1534,14 @@ impl Render for ViewerPanel {
         let theme = cx.theme().clone();
         let ffmpeg_ready = resolve_ffmpeg_path(self.ffmpeg_hint().as_deref()).is_some();
         let has_media = self.media.is_some();
+        let has_b = self.media_b.is_some();
 
-        let (progress_ratio, frame_hud, timecode_hud) = if let Some(media) = &self.media {
+        let (progress_ratio, ram_ratio, frame_hud, timecode_hud) = if let Some(media) = &self.media
+        {
             let denom = media.frame_count.saturating_sub(1).max(1) as f32;
             let ratio = (self.current_frame as f32 / denom).clamp(0.0, 1.0);
+            let ram_cov = (self.raw_cache_a.len() as f32 / media.frame_count.max(1) as f32)
+                .clamp(0.0, 1.0);
             let disp_num = media.display_frame_number(self.current_frame);
             let hud = format!(
                 "Frame {}  ({} / {})",
@@ -769,26 +1550,40 @@ impl Render for ViewerPanel {
                 media.frame_count
             );
             let tc = format_timecode(self.current_frame, self.playback_fps);
-            (ratio, hud, tc)
+            (ratio, ram_cov, hud, tc)
         } else {
-            (0.0, "No media loaded".to_string(), "00:00:00:00".to_string())
+            (
+                0.0,
+                0.0,
+                "No media loaded".to_string(),
+                "00:00:00:00".to_string(),
+            )
         };
 
         let scrub_bounds_paint = self.scrub_bounds.clone();
         let vp_bounds_paint = self.viewport_bounds.clone();
         let viewer_entity_resize = cx.entity().downgrade();
-        let viewer_entity_menu = cx.entity().downgrade();
+        let viewer_entity_zoom = cx.entity().downgrade();
+        let viewer_entity_color = cx.entity().downgrade();
+        let viewer_entity_layer = cx.entity().downgrade();
         let current_zoom = self.zoom;
         let fit_pct = self.compute_fit_percent();
         let zoom_label = self.zoom_menu_label();
+        let current_transform = self.grade.transform;
+        let exr_layers = self
+            .media
+            .as_ref()
+            .map(|m| m.exr_layers.clone())
+            .unwrap_or_default();
+        let selected_layer = self.selected_exr_layer.clone();
 
-        // Precompute fixed pixel dimensions when user selects an explicit zoom percentage
-        let explicit_size: Option<(Pixels, Pixels)> = match (self.zoom, self.media.as_ref()) {
-            (ViewerZoom::Percent(pct), Some(media)) => {
+        let explicit_size: Option<(Pixels, Pixels)> = match (self.zoom, self.displayed_media_dims())
+        {
+            (ViewerZoom::Percent(pct), Some((w, h))) => {
                 let factor = pct as f32 / 100.0;
                 Some((
-                    px((media.width as f32 * factor).max(1.0)),
-                    px((media.height as f32 * factor).max(1.0)),
+                    px((w as f32 * factor).max(1.0)),
+                    px((h as f32 * factor).max(1.0)),
                 ))
             }
             _ => None,
@@ -802,8 +1597,8 @@ impl Render for ViewerPanel {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .gap_3()
-            .p_5()
+            .gap_2()
+            .p_4()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if let Some(first) = paths.paths().first().cloned() {
                     this.open_path(first, window, cx);
@@ -818,6 +1613,9 @@ impl Render for ViewerPanel {
                     "end" => this.fast_forward_to_end(cx),
                     "0" => this.set_zoom(ViewerZoom::Fit, cx),
                     "1" => this.set_zoom(ViewerZoom::Percent(100), cx),
+                    "[" => this.adjust_exposure(-0.5, cx),
+                    "]" => this.adjust_exposure(0.5, cx),
+                    "s" => this.toggle_scopes(cx),
                     _ => {}
                 }
             }))
@@ -825,76 +1623,99 @@ impl Render for ViewerPanel {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.is_scrubbing = false;
+                    this.is_dragging_wipe = false;
                     this.pan_drag_start = None;
                 }),
             )
-            // Top Header with interactive Zoom Menu in top-right corner
+            // Top Header with Scopes toggle + interactive Zoom Menu
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .pb_3()
+                    .pb_2()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
-                        panel_header(
-                            "Media Viewer",
-                            "Inspect QuickTime ProRes, MP4/MOV/MKV videos, and numbered image sequences with frame-accurate transport & FPS control.",
-                            cx,
-                        )
-                        .pb_0()
-                        .border_b_0(),
+                        panel_header("Media Viewer", cx)
+                            .pb_0()
+                            .border_b_0(),
                     )
                     .child(
-                        Button::new("vw-zoom-menu")
-                            .label(zoom_label)
-                            .icon(IconName::ZoomIn)
-                            .outline()
-                            .small()
-                            .dropdown_menu_with_anchor(
-                                Anchor::TopRight,
-                                move |mut menu, _, _| {
-                                    let fit_item_label = match fit_pct {
-                                        Some(pct) => format!("Fit to Window ({pct}%)"),
-                                        None => "Fit to Window".into(),
-                                    };
-                                    let weak = viewer_entity_menu.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(fit_item_label)
-                                            .checked(current_zoom == ViewerZoom::Fit)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    this.set_zoom(ViewerZoom::Fit, cx);
-                                                });
-                                            }),
-                                    );
-                                    menu = menu.separator();
-                                    for &pct in ZOOM_LEVELS {
-                                        let weak = viewer_entity_menu.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(format!("{pct}%"))
-                                                .checked(current_zoom == ViewerZoom::Percent(pct))
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = weak.update(cx, |this, cx| {
-                                                        this.set_zoom(
-                                                            ViewerZoom::Percent(pct),
-                                                            cx,
-                                                        );
-                                                    });
-                                                }),
-                                        );
-                                    }
-                                    menu
-                                },
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child({
+                                let b = Button::new("vw-toggle-scopes")
+                                    .label("Scopes & Inspector")
+                                    .icon(IconName::FileSearch)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_scopes(cx);
+                                    }));
+                                if self.show_scopes {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                }
+                            })
+                            .child(
+                                Button::new("vw-zoom-menu")
+                                    .label(zoom_label)
+                                    .icon(IconName::ZoomIn)
+                                    .outline()
+                                    .small()
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopRight,
+                                        move |mut menu, _, _| {
+                                            let fit_item_label = match fit_pct {
+                                                Some(pct) => format!("Fit to Window ({pct}%)"),
+                                                None => "Fit to Window".into(),
+                                            };
+                                            let weak = viewer_entity_zoom.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(fit_item_label)
+                                                    .checked(current_zoom == ViewerZoom::Fit)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            this.set_zoom(ViewerZoom::Fit, cx);
+                                                        });
+                                                    }),
+                                            );
+                                            menu = menu.separator();
+                                            for &pct in ZOOM_LEVELS {
+                                                let weak = viewer_entity_zoom.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(format!("{pct}%"))
+                                                        .checked(
+                                                            current_zoom
+                                                                == ViewerZoom::Percent(pct),
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = weak.update(cx, |this, cx| {
+                                                                this.set_zoom(
+                                                                    ViewerZoom::Percent(pct),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    ),
                             ),
                     ),
             )
-            // Source & Metadata Toolbar
+            // Compact Source, Presets & Grade Control Strip
             .child(
                 section_card(cx)
-                    .py_3()
+                    .py_2()
+                    .px_3()
+                    .gap_2()
+                    // Row 1: Presets + Open A/B + RAM Pre-Cache + Preview Scale
                     .child(
                         div()
                             .flex()
@@ -903,39 +1724,73 @@ impl Render for ViewerPanel {
                             .gap_2()
                             .child(
                                 Button::new("vw-open-file")
-                                    .label("Open Video / Frame")
+                                    .label("Open A")
                                     .icon(IconName::Video)
                                     .primary()
-                                    .small()
+                                    .xsmall()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.pick_video_or_frame(window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("vw-open-seq")
-                                    .label("Open Sequence Folder")
+                                    .label("Seq Folder")
                                     .icon(IconName::FolderOpen)
                                     .outline()
-                                    .small()
+                                    .xsmall()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.pick_sequence_folder(window, cx);
                                     })),
                             )
-                            // Media info badges
+                            .child(
+                                Button::new("vw-open-b")
+                                    .label(if has_b { "Change B" } else { "Compare B" })
+                                    .icon(IconName::ArrowRightLeft)
+                                    .outline()
+                                    .xsmall()
+                                    .disabled(!has_media)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_b_source(cx);
+                                    })),
+                            )
+                            .when(has_b, |el| {
+                                el.child(
+                                    Button::new("vw-clear-b")
+                                        .icon(IconName::X)
+                                        .tooltip("Close B comparison source")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.media_b = None;
+                                            this.compare_mode = CompareMode::Off;
+                                            this.clear_cache_b();
+                                            this.invalidate_graded_cache();
+                                            this.refresh_current_display();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(has_media, |el| {
+                                let precache_btn = Button::new("vw-ram-cache")
+                                    .label(if self.is_precaching {
+                                        format!("Stop Cache ({})", self.raw_cache_a.len())
+                                    } else {
+                                        format!("RAM Cache ({})", self.raw_cache_a.len())
+                                    })
+                                    .xsmall()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_ram_precache(cx);
+                                    }));
+                                el.child(if self.is_precaching {
+                                    precache_btn.danger()
+                                } else {
+                                    precache_btn.outline()
+                                })
+                            })
                             .when_some(self.media.as_ref(), |row, media| {
                                 row.child(status_badge(media.codec_label(), BadgeKind::Info, cx))
                                     .child(status_badge(
                                         format!("{}x{}", media.width, media.height),
-                                        BadgeKind::Neutral,
-                                        cx,
-                                    ))
-                                    .child(status_badge(
-                                        format!(
-                                            "{} frames ({}..{})",
-                                            media.frame_count,
-                                            media.first_display_frame(),
-                                            media.last_display_frame()
-                                        ),
                                         BadgeKind::Neutral,
                                         cx,
                                     ))
@@ -945,211 +1800,864 @@ impl Render for ViewerPanel {
                                     .ml_auto()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
-                                    .child(if ffmpeg_ready {
-                                        status_badge("FFmpeg Ready", BadgeKind::Success, cx)
-                                    } else {
-                                        status_badge(
-                                            "Sequences Built-In · Video Needs FFmpeg",
+                                    .gap_1()
+                                    .when(!ffmpeg_ready, |el| {
+                                        el.child(status_badge(
+                                            "No FFmpeg",
                                             BadgeKind::Warning,
                                             cx,
-                                        )
+                                        ))
                                     })
-                                    .child(
-                                        div().flex().items_center().gap_1().children(
-                                            PreviewScale::ALL.into_iter().enumerate().map(
-                                                |(i, sc)| {
-                                                    let b = Button::new(("vw-scale", i))
-                                                        .label(sc.label())
-                                                        .xsmall()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.set_preview_scale(sc, cx);
-                                                            },
-                                                        ));
-                                                    if self.preview_scale == sc {
-                                                        b.primary()
-                                                    } else {
-                                                        b.outline()
-                                                    }
-                                                },
-                                            ),
+                                    .children(PreviewScale::ALL.into_iter().enumerate().map(
+                                        |(i, sc)| {
+                                            let b = Button::new(("vw-scale", i))
+                                                .label(sc.label())
+                                                .xsmall()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_preview_scale(sc, cx);
+                                                }));
+                                            if self.preview_scale == sc {
+                                                b.primary()
+                                            } else {
+                                                b.outline()
+                                            }
+                                        },
+                                    )),
+                            ),
+                    )
+                    // Row 2: Color Management, EXR Layer, LUT, Exposure, Gamma, Channels & A/B Compare
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            // EXR Layer selector (shown when EXR has layers)
+                            .when(!exr_layers.is_empty(), |el| {
+                                let active_layer_label = selected_layer
+                                    .clone()
+                                    .unwrap_or_else(|| "RGBA".into());
+                                let layers_for_menu = exr_layers.clone();
+                                let cur_layer = selected_layer.clone();
+                                el.child(
+                                    Button::new("vw-exr-layer")
+                                        .label(format!("EXR: {active_layer_label}"))
+                                        .icon(IconName::Layers2)
+                                        .outline()
+                                        .xsmall()
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::TopLeft,
+                                            move |mut menu, _, _| {
+                                                menu = menu.label("EXR Layers / AOVs");
+                                                for l in &layers_for_menu {
+                                                    let lname = l.name.clone();
+                                                    let display = format!(
+                                                        "{} ({})",
+                                                        l.name,
+                                                        l.channels.join(",")
+                                                    );
+                                                    let is_sel = cur_layer.as_deref()
+                                                        == Some(l.name.as_str());
+                                                    let weak = viewer_entity_layer.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(display)
+                                                            .checked(is_sel)
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = weak.update(cx, |this, cx| {
+                                                                    this.set_exr_layer(
+                                                                        lname.clone(),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    );
+                                                }
+                                                menu
+                                            },
                                         ),
+                                )
+                            })
+                            // Color View Transform dropdown (ACES / AgX / Rec.709 / Linear->sRGB / Bypass)
+                            .child(
+                                Button::new("vw-color-xform")
+                                    .label(format!("View: {}", current_transform.short_label()))
+                                    .icon(IconName::Palette)
+                                    .outline()
+                                    .xsmall()
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopLeft,
+                                        move |mut menu, _, _| {
+                                            menu = menu.label("Color View Transform");
+                                            for xform in ColorViewTransform::ALL {
+                                                let weak = viewer_entity_color.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(xform.label())
+                                                        .checked(current_transform == xform)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = weak.update(cx, |this, cx| {
+                                                                this.set_color_transform(xform, cx);
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
                                     ),
+                            )
+                            // .cube LUT controls
+                            .child(
+                                Button::new("vw-load-lut")
+                                    .label(match &self.loaded_lut {
+                                        Some(l) => format!("LUT: {}", l.title),
+                                        None => ".cube LUT".into(),
+                                    })
+                                    .outline()
+                                    .xsmall()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_cube_lut(cx);
+                                    })),
+                            )
+                            .when(self.loaded_lut.is_some(), |el| {
+                                let tog = Button::new("vw-toggle-lut")
+                                    .label(if self.grade.lut_enabled { "On" } else { "Off" })
+                                    .xsmall()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.grade.lut_enabled = !this.grade.lut_enabled;
+                                        this.invalidate_graded_cache();
+                                        this.refresh_current_display();
+                                        cx.notify();
+                                    }));
+                                el.child(if self.grade.lut_enabled {
+                                    tog.primary()
+                                } else {
+                                    tog.ghost()
+                                })
+                                .child(
+                                    Button::new("vw-clear-lut")
+                                        .icon(IconName::X)
+                                        .tooltip("Unload .cube LUT")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.loaded_lut = None;
+                                            this.invalidate_graded_cache();
+                                            this.refresh_current_display();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            // Exposure EV (- / value reset / +)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        Button::new("vw-ev-dn")
+                                            .label("-")
+                                            .outline()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.adjust_exposure(-0.5, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("vw-ev-reset")
+                                            .label(format!("{:+.1} EV", self.grade.exposure_ev))
+                                            .tooltip("Click to reset Exposure to 0.0 EV ([ / ])")
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reset_exposure(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("vw-ev-up")
+                                            .label("+")
+                                            .outline()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.adjust_exposure(0.5, cx);
+                                            })),
+                                    ),
+                            )
+                            // Gamma (- / value reset / +)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        Button::new("vw-gam-dn")
+                                            .label("-")
+                                            .outline()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.adjust_gamma(-0.1, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("vw-gam-reset")
+                                            .label(format!("γ {:.1}", self.grade.gamma))
+                                            .tooltip("Click to reset Gamma to 1.0")
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reset_gamma(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("vw-gam-up")
+                                            .label("+")
+                                            .outline()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.adjust_gamma(0.1, cx);
+                                            })),
+                                    ),
+                            )
+                            // Channel Isolation (RGB / R / G / B / A / Y)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .children(ChannelView::ALL.into_iter().enumerate().map(
+                                        |(i, ch)| {
+                                            let b = Button::new(("vw-ch", i))
+                                                .label(ch.label())
+                                                .xsmall()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_channel(ch, cx);
+                                                }));
+                                            if self.grade.channel == ch {
+                                                b.primary()
+                                            } else {
+                                                b.outline()
+                                            }
+                                        },
+                                    )),
+                            )
+                            // A/B Compare mode selector (shown when B is loaded)
+                            .when(has_b, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .ml_auto()
+                                        .children(CompareMode::ALL.into_iter().enumerate().map(
+                                            |(i, cm)| {
+                                                let b = Button::new(("vw-cmp", i))
+                                                    .label(cm.label())
+                                                    .xsmall()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_compare_mode(cm, cx);
+                                                    }));
+                                                if self.compare_mode == cm {
+                                                    b.primary()
+                                                } else {
+                                                    b.outline()
+                                                }
+                                            },
+                                        ))
+                                        .when(self.compare_mode == CompareMode::Difference, |d| {
+                                            d.child(
+                                                Button::new("vw-diff-gain")
+                                                    .label(format!("{}x", self.diff_gain as u32))
+                                                    .tooltip("Cycle Difference boost gain (1x / 4x / 8x)")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.diff_gain = if this.diff_gain < 2.0 {
+                                                            4.0
+                                                        } else if this.diff_gain < 6.0 {
+                                                            8.0
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        this.invalidate_graded_cache();
+                                                        this.refresh_current_display();
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                    // Row 3: Unified Viewer Presets
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(field_label("Presets:", cx))
+                            .children(self.presets.clone().into_iter().enumerate().map(|(i, p)| {
+                                let active = self.selected_preset.as_deref() == Some(&p.name);
+                                let b = Button::new(("vw-preset", i))
+                                    .label(p.name.clone())
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_preset(&p, window, cx);
+                                    }));
+                                if active { b.primary() } else { b.outline() }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .ml_auto()
+                                    .child(
+                                        div()
+                                            .w(px(140.))
+                                            .child(Input::new(&self.preset_name_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("vw-save-preset")
+                                            .label("Save")
+                                            .icon(IconName::Save)
+                                            .outline()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_preset(window, cx);
+                                            })),
+                                    )
+                                    .when(self.selected_preset.is_some(), |el| {
+                                        el.child(
+                                            Button::new("vw-del-preset")
+                                                .icon(IconName::Trash)
+                                                .tooltip("Delete selected preset")
+                                                .ghost()
+                                                .xsmall()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.delete_selected_preset(cx);
+                                                })),
+                                        )
+                                    }),
                             ),
                     ),
             )
-            // Main Viewport Canvas (stays fixed to window layout; only video image scales inside)
+            // Center Area: Viewport Canvas + Optional Collapsible Scopes & Pixel Inspector Drawer
             .child(
                 div()
-                    .id("viewer-canvas")
-                    .relative()
+                    .flex()
                     .flex_1()
                     .min_w_0()
-                    .min_h(px(260.))
-                    .rounded_lg()
-                    .bg(gpui_kit::rgb(0x111111))
-                    .border_1()
-                    .border_color(theme.border)
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                            window.focus(&this.focus_handle, cx);
-                            if ev.click_count >= 2 {
-                                this.pan_offset = Point::default();
-                                this.pan_drag_start = None;
-                                cx.notify();
-                            } else if matches!(this.zoom, ViewerZoom::Percent(_)) {
-                                this.pan_drag_start = Some((ev.position, this.pan_offset));
-                            }
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                        if let Some((start_mouse, start_pan)) = this.pan_drag_start {
-                            this.pan_offset = Point {
-                                x: start_pan.x + (ev.position.x - start_mouse.x),
-                                y: start_pan.y + (ev.position.y - start_mouse.y),
-                            };
-                            cx.notify();
-                        }
-                    }))
-                    // Track live viewport size so Fit zoom percentage updates as window resizes
+                    .min_h(px(240.))
+                    .gap_3()
+                    // Main Viewport Canvas
                     .child(
-                        canvas(
-                            |bounds, _, _| bounds,
-                            move |bounds, _, _, cx| {
-                                let prev = vp_bounds_paint.get();
-                                let dw: f32 = (bounds.size.width - prev.size.width).into();
-                                let dh: f32 = (bounds.size.height - prev.size.height).into();
-                                if dw.abs() > 0.5 || dh.abs() > 0.5 {
-                                    vp_bounds_paint.set(bounds);
-                                    let _ = viewer_entity_resize.update(cx, |_, cx| {
+                        div()
+                            .id("viewer-canvas")
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .rounded_lg()
+                            .bg(gpui_kit::rgb(0x111111))
+                            .border_1()
+                            .border_color(theme.border)
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                    window.focus(&this.focus_handle, cx);
+                                    if this.compare_mode == CompareMode::Wipe
+                                        && this.media_b.is_some()
+                                    {
+                                        if ev.click_count >= 2 {
+                                            this.wipe_x = 0.5;
+                                            this.refresh_current_display();
+                                            cx.notify();
+                                        } else {
+                                            this.is_dragging_wipe = true;
+                                            this.update_wipe_from_cursor(ev.position, cx);
+                                        }
+                                    } else if ev.click_count >= 2 {
+                                        this.pan_offset = Point::default();
+                                        this.pan_drag_start = None;
                                         cx.notify();
-                                    });
+                                    } else if matches!(this.zoom, ViewerZoom::Percent(_)) {
+                                        this.pan_drag_start = Some((ev.position, this.pan_offset));
+                                    }
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                if this.is_dragging_wipe {
+                                    this.update_wipe_from_cursor(ev.position, cx);
+                                    return;
                                 }
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .child(if let Some(frame_img) = &self.current_image {
-                        if let Some((w, h)) = explicit_size {
-                            div()
+                                if let Some((start_mouse, start_pan)) = this.pan_drag_start {
+                                    this.pan_offset = Point {
+                                        x: start_pan.x + (ev.position.x - start_mouse.x),
+                                        y: start_pan.y + (ev.position.y - start_mouse.y),
+                                    };
+                                    cx.notify();
+                                    return;
+                                }
+                                if !this.is_playing && this.current_display_bgra.is_some() {
+                                    this.update_pixel_inspector(ev.position);
+                                    cx.notify();
+                                }
+                            }))
+                            // Track live viewport size so Fit zoom & Pixel Inspector stay accurate on resize
+                            .child(
+                                canvas(
+                                    |bounds, _, _| bounds,
+                                    move |bounds, _, _, cx| {
+                                        let prev = vp_bounds_paint.get();
+                                        let dw: f32 =
+                                            (bounds.size.width - prev.size.width).into();
+                                        let dh: f32 =
+                                            (bounds.size.height - prev.size.height).into();
+                                        let dx: f32 = (bounds.origin.x - prev.origin.x).into();
+                                        let dy: f32 = (bounds.origin.y - prev.origin.y).into();
+                                        if dw.abs() > 0.5
+                                            || dh.abs() > 0.5
+                                            || dx.abs() > 0.5
+                                            || dy.abs() > 0.5
+                                        {
+                                            vp_bounds_paint.set(bounds);
+                                            let _ = viewer_entity_resize.update(cx, |_, cx| {
+                                                cx.notify();
+                                            });
+                                        }
+                                    },
+                                )
                                 .absolute()
-                                .inset_0()
-                                .overflow_hidden()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
+                                .inset_0(),
+                            )
+                            .child(if let Some(frame_img) = &self.current_image {
+                                if let Some((w, h)) = explicit_size {
                                     div()
-                                        .flex_shrink_0()
-                                        .relative()
-                                        .left(self.pan_offset.x)
-                                        .top(self.pan_offset.y)
-                                        .w(w)
-                                        .h(h)
+                                        .absolute()
+                                        .inset_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .child(
-                                            img(ImageSource::Render(frame_img.clone()))
+                                            div()
+                                                .flex_shrink_0()
+                                                .relative()
+                                                .left(self.pan_offset.x)
+                                                .top(self.pan_offset.y)
                                                 .w(w)
                                                 .h(h)
-                                                .object_fit(ObjectFit::Fill),
-                                        ),
-                                )
-                                .into_any_element()
-                        } else {
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    img(ImageSource::Render(frame_img.clone()))
-                                        .size_full()
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                                .into_any_element()
-                        }
-                    } else if self.is_loading_frame {
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("Decoding frame...")
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_2()
-                            .p_6()
-                            .child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child(IconName::MonitorPlay),
-                            )
-                            .child(
+                                                .child(
+                                                    img(ImageSource::Render(frame_img.clone()))
+                                                        .w(w)
+                                                        .h(h)
+                                                        .object_fit(ObjectFit::Fill),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            img(ImageSource::Render(frame_img.clone()))
+                                                .size_full()
+                                                .object_fit(ObjectFit::Contain),
+                                        )
+                                        .into_any_element()
+                                }
+                            } else if self.is_loading_frame {
                                 div()
                                     .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(gpui_kit::rgb(0xCCCCCC))
-                                    .child("Drop a video file or image sequence here"),
-                            )
-                            .child(
+                                    .text_color(theme.muted_foreground)
+                                    .child("Decoding frame...")
+                                    .into_any_element()
+                            } else {
                                 div()
-                                    .text_xs()
-                                    .text_color(gpui_kit::rgb(0x888888))
-                                    .child("Supports QuickTime ProRes (.mov), MP4, MKV, AVI, WebM, and PNG/EXR/JPEG/TIFF sequences"),
-                            )
-                            .into_any_element()
-                    })
-                    // Subtle top-left title HUD when media is loaded
-                    .when_some(self.media.as_ref(), |el, media| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_2()
-                                .left_3()
-                                .px_2()
-                                .py(px(3.))
-                                .rounded_sm()
-                                .bg(gpui_kit::black().opacity(0.65))
-                                .text_xs()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_color(gpui_kit::rgb(0xE8E8E8))
-                                .child(media.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top_2()
-                                .right_3()
-                                .px_2()
-                                .py(px(3.))
-                                .rounded_sm()
-                                .bg(gpui_kit::black().opacity(0.65))
-                                .text_xs()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_color(gpui_kit::rgb(0xE8E8E8))
-                                .child(format!(
-                                    "{} · {} fps",
-                                    timecode_hud,
-                                    format_fps_display(self.playback_fps)
-                                )),
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_2()
+                                    .p_6()
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(IconName::MonitorPlay),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(gpui_kit::rgb(0xCCCCCC))
+                                            .child("Drop a video file or EXR/image sequence here"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(gpui_kit::rgb(0x888888))
+                                            .child("Supports ProRes/MP4/MOV, MultiLayer OpenEXR AOVs, ACES/AgX, .cube LUTs, A/B Wipe & Live Scopes"),
+                                    )
+                                    .into_any_element()
+                            })
+                            // Top HUD overlays
+                            .when_some(self.media.as_ref(), |el, media| {
+                                let a_title = if let Some(mb) = &self.media_b
+                                    && self.compare_mode != CompareMode::Off
+                                {
+                                    format!(
+                                        "A: {}  |  B: {} ({})",
+                                        media.title,
+                                        mb.title,
+                                        self.compare_mode.label()
+                                    )
+                                } else {
+                                    media.title.clone()
+                                };
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_2()
+                                        .left_3()
+                                        .px_2()
+                                        .py(px(3.))
+                                        .rounded_sm()
+                                        .bg(gpui_kit::black().opacity(0.68))
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(gpui_kit::rgb(0xE8E8E8))
+                                        .child(a_title),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_2()
+                                        .right_3()
+                                        .px_2()
+                                        .py(px(3.))
+                                        .rounded_sm()
+                                        .bg(gpui_kit::black().opacity(0.68))
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(gpui_kit::rgb(0xE8E8E8))
+                                        .child(format!(
+                                            "{} · {} fps · {}",
+                                            timecode_hud,
+                                            format_fps_display(self.playback_fps),
+                                            self.grade.transform.short_label()
+                                        )),
+                                )
+                            })
+                            // Live bottom-left Pixel Inspector HUD pill on hover
+                            .when_some(self.hovered_pixel.as_ref(), |el, px_sample| {
+                                let [r8, g8, b8, _] = px_sample.display_rgba8;
+                                let [rf, gf, bf, af] = px_sample.source_rgba_f32;
+                                let swatch_u32 = ((r8 as u32) << 16)
+                                    | ((g8 as u32) << 8)
+                                    | (b8 as u32);
+                                let float_tag = if px_sample.is_hdr_source {
+                                    "HDR"
+                                } else {
+                                    "f32"
+                                };
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_2()
+                                        .left_3()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_2()
+                                        .py(px(3.))
+                                        .rounded_sm()
+                                        .bg(gpui_kit::black().opacity(0.76))
+                                        .child(
+                                            div()
+                                                .size(px(12.))
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(gpui_kit::rgb(0x888888))
+                                                .bg(gpui_kit::rgb(swatch_u32)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_color(gpui_kit::rgb(0xE8E8E8))
+                                                .child(format!(
+                                                    "({},{}) {} RGB({},{},{}) {float_tag}({:.3},{:.3},{:.3},a:{:.2}) Y:{:.3}",
+                                                    px_sample.x,
+                                                    px_sample.y,
+                                                    px_sample.hex,
+                                                    r8,
+                                                    g8,
+                                                    b8,
+                                                    rf,
+                                                    gf,
+                                                    bf,
+                                                    af,
+                                                    px_sample.luma
+                                                )),
+                                        ),
+                                )
+                            }),
+                    )
+                    // Collapsible Right-Hand Scopes & Pixel Inspector Drawer
+                    .when(self.show_scopes, |row| {
+                        row.child(
+                            section_card(cx)
+                                .w(px(288.))
+                                .h_full()
+                                .min_h_0()
+                                .p_3()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("vw-scopes-scroll")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_3()
+                                        .overflow_y_scrollbar()
+                                        // Pixel Inspector Card
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .p_2()
+                                                .rounded_md()
+                                                .bg(theme.background)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .child(section_title("Pixel Inspector", cx))
+                                                .child(if let Some(p) = &self.hovered_pixel {
+                                                    let [r8, g8, b8, a8] = p.display_rgba8;
+                                                    let [rf, gf, bf, af] = p.source_rgba_f32;
+                                                    let sw = ((r8 as u32) << 16)
+                                                        | ((g8 as u32) << 8)
+                                                        | (b8 as u32);
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .size(px(20.))
+                                                                        .rounded_sm()
+                                                                        .border_1()
+                                                                        .border_color(theme.border)
+                                                                        .bg(gpui_kit::rgb(sw)),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_family(
+                                                                            theme.mono_font_family
+                                                                                .clone(),
+                                                                        )
+                                                                        .text_color(theme.foreground)
+                                                                        .child(format!(
+                                                                            "X:{} Y:{}  {}",
+                                                                            p.x, p.y, p.hex
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_family(
+                                                                    theme.mono_font_family.clone(),
+                                                                )
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(format!(
+                                                                    "8-bit: R:{r8} G:{g8} B:{b8} A:{a8}"
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_family(
+                                                                    theme.mono_font_family.clone(),
+                                                                )
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(format!(
+                                                                    "{}: {:.3}, {:.3}, {:.3}, {:.2}",
+                                                                    if p.is_hdr_source {
+                                                                        "Linear"
+                                                                    } else {
+                                                                        "Float"
+                                                                    },
+                                                                    rf,
+                                                                    gf,
+                                                                    bf,
+                                                                    af
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_family(
+                                                                    theme.mono_font_family.clone(),
+                                                                )
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(format!(
+                                                                    "Luma Y: {:.4}",
+                                                                    p.luma
+                                                                )),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Hover over the viewport to inspect pixel values.")
+                                                        .into_any_element()
+                                                }),
+                                        )
+                                        // Histogram
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(section_title("RGB + Luma Histogram", cx))
+                                                .child(if let Some(sc) = &self.scopes_images {
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(116.))
+                                                        .rounded_md()
+                                                        .overflow_hidden()
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .child(
+                                                            img(ImageSource::Render(
+                                                                sc.histogram.clone(),
+                                                            ))
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Fill),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .h(px(90.))
+                                                        .rounded_md()
+                                                        .bg(theme.background)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Load media to view histogram")
+                                                        .into_any_element()
+                                                }),
+                                        )
+                                        // Waveform Monitor
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(section_title("RGB Waveform (0-100 IRE)", cx))
+                                                .child(if let Some(sc) = &self.scopes_images {
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(124.))
+                                                        .rounded_md()
+                                                        .overflow_hidden()
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .child(
+                                                            img(ImageSource::Render(
+                                                                sc.waveform.clone(),
+                                                            ))
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Fill),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .h(px(90.))
+                                                        .rounded_md()
+                                                        .bg(theme.background)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Load media to view waveform")
+                                                        .into_any_element()
+                                                }),
+                                        )
+                                        // Vectorscope
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(section_title("Rec.709 Vectorscope", cx))
+                                                .child(if let Some(sc) = &self.scopes_images {
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .justify_center()
+                                                        .child(
+                                                            div()
+                                                                .size(px(176.))
+                                                                .rounded_md()
+                                                                .overflow_hidden()
+                                                                .border_1()
+                                                                .border_color(theme.border)
+                                                                .child(
+                                                                    img(ImageSource::Render(
+                                                                        sc.vectorscope.clone(),
+                                                                    ))
+                                                                    .size_full()
+                                                                    .object_fit(ObjectFit::Fill),
+                                                                ),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .h(px(90.))
+                                                        .rounded_md()
+                                                        .bg(theme.background)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Load media to view vectorscope")
+                                                        .into_any_element()
+                                                }),
+                                        ),
+                                ),
                         )
                     }),
             )
             // Timeline Scrubber & Transport Deck
             .child(
                 section_card(cx)
-                    .gap_3()
-                    .py_3()
-                    // Scrubber Track + Frame Readout
+                    .gap_2()
+                    .py_2()
+                    .px_3()
                     .child(
                         div()
                             .flex()
@@ -1171,19 +2679,19 @@ impl Render for ViewerPanel {
                                         div()
                                             .text_color(theme.muted_foreground)
                                             .child(format!(
-                                                "TC {timecode_hud} · Cache {}/{}",
-                                                self.frame_cache.len(),
-                                                MAX_CACHED_FRAMES
+                                                "TC {timecode_hud} · RAM {}/{}",
+                                                self.raw_cache_a.len(),
+                                                MAX_RAM_CACHED_FRAMES
                                             )),
                                     ),
                             )
-                            // Clickable / draggable timeline scrubber bar
+                            // Clickable / draggable timeline scrubber bar with RAM-cache indicator
                             .child(
                                 div()
                                     .id("viewer-scrubber")
                                     .relative()
                                     .w_full()
-                                    .h(px(20.))
+                                    .h(px(18.))
                                     .flex()
                                     .items_center()
                                     .cursor_pointer()
@@ -1200,7 +2708,6 @@ impl Render for ViewerPanel {
                                             this.scrub_to_position(ev.position, cx);
                                         }
                                     }))
-                                    // Measure bounds cleanly on every paint
                                     .child(
                                         canvas(
                                             |bounds, _, _| bounds,
@@ -1211,9 +2718,9 @@ impl Render for ViewerPanel {
                                         .absolute()
                                         .inset_0(),
                                     )
-                                    // Track background
                                     .child(
                                         div()
+                                            .relative()
                                             .w_full()
                                             .h(px(6.))
                                             .rounded_full()
@@ -1221,8 +2728,22 @@ impl Render for ViewerPanel {
                                             .border_1()
                                             .border_color(theme.border)
                                             .overflow_hidden()
+                                            // Subtle emerald RAM cache coverage fill
                                             .child(
                                                 div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left_0()
+                                                    .h_full()
+                                                    .w(relative(ram_ratio))
+                                                    .bg(theme.success.opacity(0.32)),
+                                            )
+                                            // Primary playhead progress fill
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left_0()
                                                     .h_full()
                                                     .w(relative(progress_ratio))
                                                     .bg(theme.primary),
@@ -1237,8 +2758,7 @@ impl Render for ViewerPanel {
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap_3()
-                            // Left: Transport Deck
+                            .gap_2()
                             .child(
                                 div()
                                     .flex()
@@ -1320,7 +2840,6 @@ impl Render for ViewerPanel {
                                         }
                                     }),
                             )
-                            // Right: Explicit Framerate Controls
                             .child(
                                 div()
                                     .flex()

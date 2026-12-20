@@ -6652,7 +6652,9 @@ version = "0.4.1"
 dependencies = [
  "chrono",
  "directories",
+ "exr",
  "image",
+ "rayon",
  "regex",
  "serde",
  "serde_json",
@@ -6660,6 +6662,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "walkdir",
+ "xxhash-rust",
 ]
 
 [[package]]

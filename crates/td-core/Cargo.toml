@@ -15,6 +15,9 @@ shell-words = "1"
 regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
+exr = "1"
+rayon = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff", "bmp", "tga", "gif", "exr"] }
 
 

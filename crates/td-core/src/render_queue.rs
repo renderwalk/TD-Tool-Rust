@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,8 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use chrono::Local;
+use directories::ProjectDirs;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::health_check::verify_frame_file;
+use crate::transcoder::is_image_file;
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -224,7 +231,7 @@ impl RenderMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobStatus {
     Pending,
     Running,
@@ -245,7 +252,11 @@ impl JobStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+fn default_max_retries() -> u32 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderJob {
     pub id: u64,
     pub renderer: RendererKind,
@@ -259,6 +270,16 @@ pub struct RenderJob {
     pub extra_args: String,
     pub status: JobStatus,
     pub elapsed_secs: Option<f64>,
+    #[serde(default)]
+    pub skip_verified_frames: bool,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default)]
+    pub frames_completed: usize,
+    #[serde(default)]
+    pub frames_skipped: usize,
+    #[serde(default)]
+    pub frames_total: usize,
 }
 
 impl RenderJob {
@@ -268,12 +289,154 @@ impl RenderJob {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| self.project_file.display().to_string())
     }
+
+    pub fn expected_frame_count(&self) -> Option<usize> {
+        match self.render_mode {
+            RenderMode::Animation => None,
+            RenderMode::SingleFrame(_) => Some(1),
+            RenderMode::FrameRange { start, end, step } => {
+                if end < start {
+                    Some(0)
+                } else {
+                    let s = step.max(1) as usize;
+                    Some(((end - start) as usize) / s + 1)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderHistoryEntry {
+    pub timestamp: String,
+    pub renderer: RendererKind,
+    pub engine: String,
+    pub scene_name: String,
+    pub frames_rendered: usize,
+    pub total_secs: f64,
+    pub avg_secs_per_frame: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RenderStatsSummary {
+    pub total_jobs: usize,
+    pub total_frames: usize,
+    pub avg_secs_per_frame: Option<f64>,
+}
+
+pub fn summarize_render_history(
+    history: &[RenderHistoryEntry],
+    renderer_filter: Option<RendererKind>,
+) -> RenderStatsSummary {
+    let mut total_jobs = 0usize;
+    let mut total_frames = 0usize;
+    let mut total_secs = 0.0f64;
+    for entry in history {
+        if let Some(r) = renderer_filter
+            && entry.renderer != r
+        {
+            continue;
+        }
+        total_jobs += 1;
+        total_frames += entry.frames_rendered;
+        total_secs += entry.total_secs;
+    }
+    let avg_secs_per_frame = if total_frames > 0 {
+        Some(total_secs / total_frames as f64)
+    } else {
+        None
+    };
+    RenderStatsSummary {
+        total_jobs,
+        total_frames,
+        avg_secs_per_frame,
+    }
+}
+
+pub fn format_duration_human(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    if total < 60 {
+        format!("{total}s")
+    } else if total < 3600 {
+        let m = total / 60;
+        let s = total % 60;
+        format!("{m}m {s:02}s")
+    } else {
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        format!("{h}h {m:02}m")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedQueueState {
+    pub jobs: Vec<RenderJob>,
+    pub interrupted: bool,
+}
+
+pub fn queue_state_path() -> Option<PathBuf> {
+    let dirs = ProjectDirs::from("com", "renderwalk", "TD-Tool")?;
+    Some(dirs.config_dir().join("render_queue_state.json"))
+}
+
+pub fn save_queue_state_to(path: &Path, jobs: &[RenderJob], interrupted: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let state = SavedQueueState {
+        jobs: jobs.to_vec(),
+        interrupted,
+    };
+    let json = serde_json::to_string_pretty(&state)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    fs::write(path, json)
+}
+
+pub fn load_queue_state_from(path: &Path) -> Option<SavedQueueState> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut state: SavedQueueState = serde_json::from_str(&raw).ok()?;
+    let mut had_running = false;
+    for job in &mut state.jobs {
+        if job.status == JobStatus::Running {
+            job.status = JobStatus::Pending;
+            had_running = true;
+        }
+    }
+    if had_running {
+        state.interrupted = true;
+    }
+    Some(state)
+}
+
+pub fn save_queue_state(jobs: &[RenderJob], interrupted: bool) {
+    if let Some(path) = queue_state_path() {
+        let _ = save_queue_state_to(&path, jobs, interrupted);
+    }
+}
+
+pub fn load_queue_state() -> Option<SavedQueueState> {
+    let path = queue_state_path()?;
+    load_queue_state_from(&path)
+}
+
+pub fn clear_queue_state() {
+    if let Some(path) = queue_state_path() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum RenderEvent {
     JobStarted { job_id: u64, command: String },
     Log { job_id: u64, line: String },
+    FrameProgress {
+        job_id: u64,
+        completed: usize,
+        skipped: usize,
+        total: usize,
+        eta_secs: Option<f64>,
+    },
+    HistoryRecorded(RenderHistoryEntry),
     JobFinished {
         job_id: u64,
         status: JobStatus,
@@ -813,6 +976,150 @@ pub fn format_command_preview(job: &RenderJob) -> String {
     }
 }
 
+/// Find an existing rendered frame file in `out_dir` matching `frame` (and optional `output_pattern` prefix).
+pub fn find_existing_frame_file(
+    out_dir: &Path,
+    output_pattern: &str,
+    frame: i32,
+) -> Option<PathBuf> {
+    if !out_dir.is_dir() {
+        return None;
+    }
+    // Extract static prefix before `#`, `$`, `%` or extension tokens in output_pattern
+    let pattern_prefix: String = output_pattern
+        .trim()
+        .chars()
+        .take_while(|c| !matches!(c, '#' | '$' | '%' | '*'))
+        .collect::<String>()
+        .trim_end_matches('.')
+        .to_lowercase();
+
+    let re = Regex::new(r"^(.*?)(\d+)\.([A-Za-z0-9]+)$").ok()?;
+    let entries = fs::read_dir(out_dir).ok()?;
+    let mut best: Option<PathBuf> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || !is_image_file(&path) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Some(c) = re.captures(&name)
+            && let Ok(num) = c[2].parse::<i64>()
+            && num == frame as i64
+        {
+            if !pattern_prefix.is_empty()
+                && !c[1].to_lowercase().starts_with(&pattern_prefix)
+            {
+                continue;
+            }
+            if best.is_none() {
+                best = Some(path);
+            }
+        }
+    }
+    best
+}
+
+enum ProcessOutcome {
+    Success,
+    Failed { exit_code: Option<i32>, message: String },
+    Cancelled,
+}
+
+fn execute_process(
+    exe: &Path,
+    args: &[String],
+    job_id: u64,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<RenderEvent>,
+) -> ProcessOutcome {
+    let mut child = match Command::new(exe)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(RenderEvent::Log {
+                job_id,
+                line: format!("[ERROR] Failed to launch renderer: {e}"),
+            });
+            return ProcessOutcome::Failed {
+                exit_code: None,
+                message: e.to_string(),
+            };
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let tx_out = tx.clone();
+    let out_handle = stdout.map(|out| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx_out.send(RenderEvent::Log { job_id, line });
+            }
+        })
+    });
+
+    let tx_err = tx.clone();
+    let err_handle = stderr.map(|err| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let _ = tx_err.send(RenderEvent::Log {
+                    job_id,
+                    line: format!("[stderr] {line}"),
+                });
+            }
+        })
+    });
+
+    let mut was_cancelled = false;
+    let exit_status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            was_cancelled = true;
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+            Err(_) => break None,
+        }
+    };
+
+    if let Some(h) = out_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = err_handle {
+        let _ = h.join();
+    }
+
+    if was_cancelled {
+        ProcessOutcome::Cancelled
+    } else if let Some(st) = exit_status {
+        if st.success() {
+            ProcessOutcome::Success
+        } else {
+            ProcessOutcome::Failed {
+                exit_code: st.code(),
+                message: format!("Exited with status {st}"),
+            }
+        }
+    } else {
+        ProcessOutcome::Failed {
+            exit_code: None,
+            message: "Process terminated unexpectedly".into(),
+        }
+    }
+}
+
 pub fn run_render_queue(
     jobs: Vec<RenderJob>,
     cancel: Arc<AtomicBool>,
@@ -832,6 +1139,199 @@ pub fn run_render_queue(
         }
 
         let started = Instant::now();
+
+        // Use per-frame resilient loop for FrameRange (when skip or retry is active) or SingleFrame with skip
+        let per_frame_list: Option<Vec<i32>> = match job.render_mode {
+            RenderMode::FrameRange { start, end, step }
+                if end >= start && (job.skip_verified_frames || job.max_retries > 0) =>
+            {
+                let s = step.max(1) as usize;
+                Some((start..=end).step_by(s).collect())
+            }
+            RenderMode::SingleFrame(f) if job.skip_verified_frames => Some(vec![f]),
+            _ => None,
+        };
+
+        if let Some(frames) = per_frame_list {
+            let total = frames.len();
+            let preview_cmd = format_command_preview(&job);
+            let _ = tx.send(RenderEvent::JobStarted {
+                job_id: job.id,
+                command: format!(
+                    "{preview_cmd}  [resilient per-frame: {total} frame(s), skip_verified={}, retries={}]",
+                    job.skip_verified_frames, job.max_retries
+                ),
+            });
+            let _ = tx.send(RenderEvent::FrameProgress {
+                job_id: job.id,
+                completed: 0,
+                skipped: 0,
+                total,
+                eta_secs: None,
+            });
+
+            let mut completed = 0usize;
+            let mut skipped = 0usize;
+            let mut rendered_secs_sum = 0.0f64;
+            let mut rendered_count = 0usize;
+            let mut failed_frames: Vec<i32> = Vec::new();
+            let mut cancelled = false;
+
+            for f in frames {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+
+                // Skip verified existing frame if requested
+                if job.skip_verified_frames
+                    && let Some(out_dir) = &job.output_dir
+                    && let Some(existing) =
+                        find_existing_frame_file(out_dir, &job.output_pattern, f)
+                    && verify_frame_file(&existing)
+                {
+                    let fname = existing
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let _ = tx.send(RenderEvent::Log {
+                        job_id: job.id,
+                        line: format!("[SKIP] Frame {f} already verified on disk ({fname})"),
+                    });
+                    skipped += 1;
+                    completed += 1;
+                    let remaining = total.saturating_sub(completed);
+                    let eta_secs = if rendered_count > 0 {
+                        Some((rendered_secs_sum / rendered_count as f64) * remaining as f64)
+                    } else {
+                        None
+                    };
+                    let _ = tx.send(RenderEvent::FrameProgress {
+                        job_id: job.id,
+                        completed,
+                        skipped,
+                        total,
+                        eta_secs,
+                    });
+                    continue;
+                }
+
+                let mut frame_job = job.clone();
+                frame_job.render_mode = RenderMode::SingleFrame(f);
+                let (exe, args) = match build_command_argv(&frame_job) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = tx.send(RenderEvent::Log {
+                            job_id: job.id,
+                            line: format!("[ERROR] Frame {f} command error: {e}"),
+                        });
+                        failed_frames.push(f);
+                        continue;
+                    }
+                };
+
+                let mut frame_ok = false;
+                let frame_started = Instant::now();
+                for attempt in 0..=job.max_retries {
+                    if attempt > 0 {
+                        let _ = tx.send(RenderEvent::Log {
+                            job_id: job.id,
+                            line: format!(
+                                "[RETRY {attempt}/{}] Retrying frame {f}...",
+                                job.max_retries
+                            ),
+                        });
+                    }
+                    match execute_process(&exe, &args, job.id, &cancel, &tx) {
+                        ProcessOutcome::Success => {
+                            frame_ok = true;
+                            break;
+                        }
+                        ProcessOutcome::Cancelled => {
+                            cancelled = true;
+                            break;
+                        }
+                        ProcessOutcome::Failed { message, .. } => {
+                            let _ = tx.send(RenderEvent::Log {
+                                job_id: job.id,
+                                line: format!(
+                                    "[ERROR] Frame {f} attempt {}/{} failed: {message}",
+                                    attempt + 1,
+                                    job.max_retries + 1
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                if cancelled {
+                    break;
+                }
+
+                if frame_ok {
+                    let dur = frame_started.elapsed().as_secs_f64();
+                    rendered_secs_sum += dur;
+                    rendered_count += 1;
+                    completed += 1;
+                } else {
+                    failed_frames.push(f);
+                    let _ = tx.send(RenderEvent::Log {
+                        job_id: job.id,
+                        line: format!(
+                            "[WARN] Skipping frame {f} after exhausting {} retry(s).",
+                            job.max_retries
+                        ),
+                    });
+                }
+
+                let remaining = total.saturating_sub(completed + failed_frames.len());
+                let eta_secs = if rendered_count > 0 {
+                    Some((rendered_secs_sum / rendered_count as f64) * remaining as f64)
+                } else {
+                    None
+                };
+                let _ = tx.send(RenderEvent::FrameProgress {
+                    job_id: job.id,
+                    completed,
+                    skipped,
+                    total,
+                    eta_secs,
+                });
+            }
+
+            let elapsed = started.elapsed().as_secs_f64();
+            if rendered_count > 0 {
+                let _ = tx.send(RenderEvent::HistoryRecorded(RenderHistoryEntry {
+                    timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    renderer: job.renderer,
+                    engine: job.engine.clone(),
+                    scene_name: job.display_name(),
+                    frames_rendered: rendered_count,
+                    total_secs: rendered_secs_sum,
+                    avg_secs_per_frame: rendered_secs_sum / rendered_count as f64,
+                }));
+            }
+
+            let final_status = if cancelled {
+                JobStatus::Cancelled
+            } else if !failed_frames.is_empty() {
+                JobStatus::Failed {
+                    exit_code: None,
+                    message: format!("{} frame(s) failed after retries", failed_frames.len()),
+                }
+            } else {
+                JobStatus::Completed
+            };
+
+            let _ = tx.send(RenderEvent::JobFinished {
+                job_id: job.id,
+                status: final_status,
+                elapsed_secs: elapsed,
+            });
+            continue;
+        }
+
+        // Whole-job execution path (Animation or zero-retry non-skip jobs) with automatic retries
         let (exe, args) = match build_command_argv(&job) {
             Ok(pair) => pair,
             Err(e) => {
@@ -853,94 +1353,45 @@ pub fn run_render_queue(
             command: full_cmd,
         });
 
-        let mut child = match Command::new(&exe)
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
+        let mut final_status = JobStatus::Cancelled;
+        for attempt in 0..=job.max_retries {
+            if attempt > 0 {
                 let _ = tx.send(RenderEvent::Log {
                     job_id: job.id,
-                    line: format!("[ERROR] Failed to launch renderer: {e}"),
+                    line: format!(
+                        "[RETRY {attempt}/{}] Retrying job #{}...",
+                        job.max_retries, job.id
+                    ),
                 });
-                let _ = tx.send(RenderEvent::JobFinished {
-                    job_id: job.id,
-                    status: JobStatus::Failed {
-                        exit_code: None,
-                        message: e.to_string(),
-                    },
-                    elapsed_secs: started.elapsed().as_secs_f64(),
-                });
-                continue;
             }
-        };
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let job_id = job.id;
-
-        let tx_out = tx.clone();
-        let out_handle = stdout.map(|out| {
-            std::thread::spawn(move || {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    let _ = tx_out.send(RenderEvent::Log { job_id, line });
+            match execute_process(&exe, &args, job.id, &cancel, &tx) {
+                ProcessOutcome::Success => {
+                    final_status = JobStatus::Completed;
+                    break;
                 }
-            })
-        });
-
-        let tx_err = tx.clone();
-        let err_handle = stderr.map(|err| {
-            std::thread::spawn(move || {
-                for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    let _ = tx_err.send(RenderEvent::Log {
-                        job_id,
-                        line: format!("[stderr] {line}"),
-                    });
+                ProcessOutcome::Cancelled => {
+                    final_status = JobStatus::Cancelled;
+                    break;
                 }
-            })
-        });
-
-        let mut was_cancelled = false;
-        let exit_status = loop {
-            if cancel.load(Ordering::Relaxed) {
-                was_cancelled = true;
-                let _ = child.kill();
-                break child.wait().ok();
+                ProcessOutcome::Failed { exit_code, message } => {
+                    final_status = JobStatus::Failed { exit_code, message };
+                }
             }
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => std::thread::sleep(Duration::from_millis(80)),
-                Err(_) => break None,
-            }
-        };
-
-        if let Some(h) = out_handle {
-            let _ = h.join();
-        }
-        if let Some(h) = err_handle {
-            let _ = h.join();
         }
 
         let elapsed = started.elapsed().as_secs_f64();
-        let final_status = if was_cancelled {
-            JobStatus::Cancelled
-        } else if let Some(st) = exit_status {
-            if st.success() {
-                JobStatus::Completed
-            } else {
-                JobStatus::Failed {
-                    exit_code: st.code(),
-                    message: format!("Exited with status {st}"),
-                }
-            }
-        } else {
-            JobStatus::Failed {
-                exit_code: None,
-                message: "Process terminated unexpectedly".into(),
-            }
-        };
+        if final_status == JobStatus::Completed {
+            let frames_est = job.expected_frame_count().unwrap_or(1).max(1);
+            let _ = tx.send(RenderEvent::HistoryRecorded(RenderHistoryEntry {
+                timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                renderer: job.renderer,
+                engine: job.engine.clone(),
+                scene_name: job.display_name(),
+                frames_rendered: frames_est,
+                total_secs: elapsed,
+                avg_secs_per_frame: elapsed / frames_est as f64,
+            }));
+        }
 
         let _ = tx.send(RenderEvent::JobFinished {
             job_id: job.id,
@@ -974,6 +1425,11 @@ mod tests {
             extra_args: "-- --samples 64".into(),
             status: JobStatus::Pending,
             elapsed_secs: None,
+            skip_verified_frames: false,
+            max_retries: 0,
+            frames_completed: 0,
+            frames_skipped: 0,
+            frames_total: 0,
         };
 
         let (exe, args) = build_command_argv(&job).unwrap();
@@ -1009,6 +1465,11 @@ mod tests {
             extra_args: "-v 4".into(),
             status: JobStatus::Pending,
             elapsed_secs: None,
+            skip_verified_frames: false,
+            max_retries: 0,
+            frames_completed: 0,
+            frames_skipped: 0,
+            frames_total: 0,
         };
         let (_, maya_args) = build_command_argv(&maya_job).unwrap();
         assert_eq!(maya_args[0..4], ["-r", "arnold", "-rd", "/renders/sh010"]);
@@ -1032,6 +1493,11 @@ mod tests {
             extra_args: "--samples 64".into(),
             status: JobStatus::Pending,
             elapsed_secs: None,
+            skip_verified_frames: false,
+            max_retries: 0,
+            frames_completed: 0,
+            frames_skipped: 0,
+            frames_total: 0,
         };
         let (_, husk_args) = build_command_argv(&houdini_job).unwrap();
         assert!(husk_args.contains(&"-R".to_string()));
@@ -1057,6 +1523,11 @@ mod tests {
             extra_args: "--scene {scene} --out {output} --frames {start}-{end}".into(),
             status: JobStatus::Pending,
             elapsed_secs: None,
+            skip_verified_frames: false,
+            max_retries: 0,
+            frames_completed: 0,
+            frames_skipped: 0,
+            frames_total: 0,
         };
         let (_, custom_args) = build_command_argv(&custom_job).unwrap();
         assert!(custom_args.contains(&"/scenes/test.scn".to_string()));
@@ -1066,5 +1537,136 @@ mod tests {
             custom_args.iter().filter(|a| *a == "/scenes/test.scn").count(),
             1
         );
+    }
+
+    #[test]
+    fn saves_and_resumes_interrupted_queue_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("queue_state.json");
+        let jobs = vec![
+            RenderJob {
+                id: 1,
+                renderer: RendererKind::Blender,
+                project_file: PathBuf::from("/tmp/a.blend"),
+                executable: PathBuf::from("/usr/bin/true"),
+                render_mode: RenderMode::FrameRange {
+                    start: 1,
+                    end: 10,
+                    step: 1,
+                },
+                output_dir: None,
+                output_pattern: "render_####".into(),
+                engine: "CYCLES".into(),
+                extra_args: String::new(),
+                status: JobStatus::Running,
+                elapsed_secs: None,
+                skip_verified_frames: true,
+                max_retries: 2,
+                frames_completed: 4,
+                frames_skipped: 0,
+                frames_total: 10,
+            },
+            RenderJob {
+                id: 2,
+                renderer: RendererKind::Blender,
+                project_file: PathBuf::from("/tmp/b.blend"),
+                executable: PathBuf::from("/usr/bin/true"),
+                render_mode: RenderMode::SingleFrame(5),
+                output_dir: None,
+                output_pattern: String::new(),
+                engine: String::new(),
+                extra_args: String::new(),
+                status: JobStatus::Pending,
+                elapsed_secs: None,
+                skip_verified_frames: true,
+                max_retries: 2,
+                frames_completed: 0,
+                frames_skipped: 0,
+                frames_total: 1,
+            },
+        ];
+
+        save_queue_state_to(&state_path, &jobs, true).unwrap();
+        let loaded = load_queue_state_from(&state_path).unwrap();
+        assert!(loaded.interrupted);
+        assert_eq!(loaded.jobs.len(), 2);
+        // Running job must reset to Pending on reload so it can resume
+        assert_eq!(loaded.jobs[0].status, JobStatus::Pending);
+        assert_eq!(loaded.jobs[1].status, JobStatus::Pending);
+    }
+
+    #[test]
+    fn skips_verified_frames_and_records_history() {
+        let dir = tempfile::tempdir().unwrap();
+        // Frame 1001: valid PNG -> should be skipped!
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([120, 80, 40]));
+        img.save(dir.path().join("shot_1001.png")).unwrap();
+        // Frame 1002: zero-byte PNG -> should NOT be skipped!
+        fs::write(dir.path().join("shot_1002.png"), b"").unwrap();
+
+        assert!(find_existing_frame_file(dir.path(), "shot_####", 1001).is_some());
+        assert!(find_existing_frame_file(dir.path(), "shot_####", 1003).is_none());
+
+        let (exe, extra_args) = if cfg!(windows) {
+            (PathBuf::from("cmd"), "/C exit 0".to_string())
+        } else {
+            (PathBuf::from("/usr/bin/true"), String::new())
+        };
+
+        let job = RenderJob {
+            id: 42,
+            renderer: RendererKind::Custom,
+            project_file: PathBuf::from("/tmp/scene.blend"),
+            executable: exe,
+            render_mode: RenderMode::FrameRange {
+                start: 1001,
+                end: 1003,
+                step: 1,
+            },
+            output_dir: Some(dir.path().to_path_buf()),
+            output_pattern: "shot_####".into(),
+            engine: String::new(),
+            extra_args,
+            status: JobStatus::Pending,
+            elapsed_secs: None,
+            skip_verified_frames: true,
+            max_retries: 1,
+            frames_completed: 0,
+            frames_skipped: 0,
+            frames_total: 3,
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_render_queue(vec![job], Arc::new(AtomicBool::new(false)), tx);
+
+        let events: Vec<RenderEvent> = rx.iter().collect();
+        let skipped_max = events
+            .iter()
+            .filter_map(|e| match e {
+                RenderEvent::FrameProgress { skipped, .. } => Some(*skipped),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        assert_eq!(skipped_max, 1);
+
+        let history_entries: Vec<&RenderHistoryEntry> = events
+            .iter()
+            .filter_map(|e| match e {
+                RenderEvent::HistoryRecorded(h) => Some(h),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(history_entries.len(), 1);
+        assert_eq!(history_entries[0].frames_rendered, 2);
+
+        let summary = summarize_render_history(
+            &history_entries.into_iter().cloned().collect::<Vec<_>>(),
+            Some(RendererKind::Custom),
+        );
+        assert_eq!(summary.total_jobs, 1);
+        assert_eq!(summary.total_frames, 2);
+        assert!(summary.avg_secs_per_frame.is_some());
+        assert_eq!(format_duration_human(125.0), "2m 05s");
     }
 }

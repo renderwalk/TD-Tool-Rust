@@ -6,9 +6,15 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::flow::{FlowWorkflow, default_workflows};
+use crate::presets::PresetStore;
 use crate::project_builder::{ProjectTemplate, default_templates};
+use crate::project_os::{
+    ProjectRecord, TextureTemplate, default_templates_dir, default_texture_templates,
+};
 use crate::render_queue::{
-    FlagPreset, RendererKind, default_flag_presets, detect_all_renderer_executables,
+    FlagPreset, RenderHistoryEntry, RendererKind, default_flag_presets,
+    detect_all_renderer_executables,
 };
 use crate::transcoder::detect_ffmpeg_executable;
 
@@ -68,8 +74,16 @@ pub struct AppConfig {
     pub renderer_executables: HashMap<RendererKind, PathBuf>,
     pub render_flag_presets: Vec<FlagPreset>,
     pub last_render_output_dir: Option<PathBuf>,
+    pub default_skip_verified_frames: bool,
+    pub default_max_retries: u32,
+    pub render_history: Vec<RenderHistoryEntry>,
     pub ffmpeg_path: Option<PathBuf>,
     pub last_transcode_output_dir: Option<PathBuf>,
+    pub presets: PresetStore,
+    pub templates_dir: PathBuf,
+    pub texture_templates: Vec<TextureTemplate>,
+    pub project_history: Vec<ProjectRecord>,
+    pub workflows: Vec<FlowWorkflow>,
 }
 
 impl Default for AppConfig {
@@ -89,8 +103,16 @@ impl Default for AppConfig {
             renderer_executables: detected_renderers,
             render_flag_presets: default_flag_presets(),
             last_render_output_dir: None,
+            default_skip_verified_frames: true,
+            default_max_retries: 2,
+            render_history: Vec::new(),
             ffmpeg_path: detect_ffmpeg_executable(),
             last_transcode_output_dir: None,
+            presets: PresetStore::default(),
+            templates_dir: default_templates_dir(),
+            texture_templates: default_texture_templates(),
+            project_history: Vec::new(),
+            workflows: default_workflows(),
         }
     }
 }
@@ -118,6 +140,16 @@ pub fn load_config_from(path: &Path) -> Result<AppConfig, ConfigError> {
     }
     if cfg.render_flag_presets.is_empty() {
         cfg.render_flag_presets = default_flag_presets();
+    }
+    cfg.presets.ensure_defaults();
+    if cfg.texture_templates.is_empty() {
+        cfg.texture_templates = default_texture_templates();
+    }
+    if cfg.templates_dir.as_os_str().is_empty() {
+        cfg.templates_dir = default_templates_dir();
+    }
+    if cfg.workflows.is_empty() {
+        cfg.workflows = default_workflows();
     }
     // Migrate legacy single `renderer_executable` into Blender map slot if needed
     if let Some(legacy) = &cfg.renderer_executable {

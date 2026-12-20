@@ -12,11 +12,14 @@ use gpui_kit::*;
 
 use td_core::config::{AppConfig, AppTheme, save_config};
 
+use crate::panels::flow_panel::FlowPanel;
+use crate::panels::health_checker::{HealthCheckerPanel, SendToRenderQueueEvent};
 use crate::panels::project_builder::ProjectBuilderPanel;
 use crate::panels::renamer_panel::RenamerPanel;
 use crate::panels::render_queue::RenderQueuePanel;
 use crate::panels::sync_panel::SyncPanel;
 use crate::panels::transcoder_panel::TranscoderPanel;
+use crate::panels::utilities_panel::UtilitiesPanel;
 use crate::panels::viewer_panel::ViewerPanel;
 use crate::themes::apply_app_theme;
 
@@ -28,8 +31,11 @@ enum ActiveTab {
     FolderSync,
     SequenceRenamer,
     RenderQueue,
+    HealthChecker,
     Transcoder,
     Viewer,
+    Flow,
+    Utilities,
 }
 
 pub struct TdToolApp {
@@ -41,8 +47,12 @@ pub struct TdToolApp {
     sync_panel: Entity<SyncPanel>,
     renamer_panel: Entity<RenamerPanel>,
     render_queue: Entity<RenderQueuePanel>,
+    health_checker: Entity<HealthCheckerPanel>,
     transcoder_panel: Entity<TranscoderPanel>,
     viewer_panel: Entity<ViewerPanel>,
+    flow_panel: Entity<FlowPanel>,
+    utilities_panel: Entity<UtilitiesPanel>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl TdToolApp {
@@ -59,10 +69,26 @@ impl TdToolApp {
         let project_builder =
             cx.new(|cx| ProjectBuilderPanel::new(shared_cfg.clone(), window, cx));
         let sync_panel = cx.new(|cx| SyncPanel::new(shared_cfg.clone(), window, cx));
-        let renamer_panel = cx.new(|cx| RenamerPanel::new(window, cx));
+        let renamer_panel = cx.new(|cx| RenamerPanel::new(shared_cfg.clone(), window, cx));
         let render_queue = cx.new(|cx| RenderQueuePanel::new(shared_cfg.clone(), window, cx));
+        let health_checker = cx.new(|cx| HealthCheckerPanel::new(shared_cfg.clone(), window, cx));
         let transcoder_panel = cx.new(|cx| TranscoderPanel::new(shared_cfg.clone(), window, cx));
         let viewer_panel = cx.new(|cx| ViewerPanel::new(shared_cfg.clone(), window, cx));
+        let flow_panel = cx.new(|cx| FlowPanel::new(shared_cfg.clone(), window, cx));
+        let utilities_panel = cx.new(|cx| UtilitiesPanel::new(shared_cfg.clone(), window, cx));
+
+        let hc_sub = cx.subscribe(
+            &health_checker,
+            |this, _, ev: &SendToRenderQueueEvent, cx| {
+                this.active_tab = ActiveTab::RenderQueue;
+                let out_dir = ev.output_dir.clone();
+                let ranges = ev.ranges.clone();
+                this.render_queue.update(cx, |rq, cx| {
+                    rq.enqueue_rerender_ranges(out_dir, ranges, cx);
+                });
+                cx.notify();
+            },
+        );
 
         let initial_open = pending_opens
             .lock()
@@ -108,8 +134,12 @@ impl TdToolApp {
             sync_panel,
             renamer_panel,
             render_queue,
+            health_checker,
             transcoder_panel,
             viewer_panel,
+            flow_panel,
+            utilities_panel,
+            _subscriptions: vec![hc_sub],
         }
     }
 
@@ -218,16 +248,22 @@ impl Render for TdToolApp {
         let theme = cx.theme().clone();
         let sync_busy = self.sync_panel.read(cx).is_running;
         let rq_busy = self.render_queue.read(cx).is_running;
+        let hc_busy = self.health_checker.read(cx).is_running;
         let tc_busy = self.transcoder_panel.read(cx).is_running;
         let vw_busy = self.viewer_panel.read(cx).is_playing;
+        let fl_busy = self.flow_panel.read(cx).is_running;
+        let ut_busy = self.utilities_panel.read(cx).is_scanning_dups;
 
         let active_panel = match self.active_tab {
             ActiveTab::ProjectBuilder => self.project_builder.clone().into_any_element(),
             ActiveTab::FolderSync => self.sync_panel.clone().into_any_element(),
             ActiveTab::SequenceRenamer => self.renamer_panel.clone().into_any_element(),
             ActiveTab::RenderQueue => self.render_queue.clone().into_any_element(),
+            ActiveTab::HealthChecker => self.health_checker.clone().into_any_element(),
             ActiveTab::Transcoder => self.transcoder_panel.clone().into_any_element(),
             ActiveTab::Viewer => self.viewer_panel.clone().into_any_element(),
+            ActiveTab::Flow => self.flow_panel.clone().into_any_element(),
+            ActiveTab::Utilities => self.utilities_panel.clone().into_any_element(),
         };
 
         div()
@@ -328,6 +364,15 @@ impl Render for TdToolApp {
                                         cx,
                                     ))
                                     .child(self.nav_item(
+                                        "nav-health",
+                                        ActiveTab::HealthChecker,
+                                        "Health Checker",
+                                        "Sequence audit & fix",
+                                        IconName::ShieldCheck,
+                                        hc_busy,
+                                        cx,
+                                    ))
+                                    .child(self.nav_item(
                                         "nav-renamer",
                                         ActiveTab::SequenceRenamer,
                                         "Sequence Renamer",
@@ -340,9 +385,27 @@ impl Render for TdToolApp {
                                         "nav-sync",
                                         ActiveTab::FolderSync,
                                         "Folder Sync",
-                                        "Built-in & rsync",
+                                        "XXH3 verify & mirror",
                                         IconName::ArrowRightLeft,
                                         sync_busy,
+                                        cx,
+                                    ))
+                                    .child(self.nav_item(
+                                        "nav-flow",
+                                        ActiveTab::Flow,
+                                        "Flow",
+                                        "Automator pipelines",
+                                        IconName::Layers2,
+                                        fl_busy,
+                                        cx,
+                                    ))
+                                    .child(self.nav_item(
+                                        "nav-utilities",
+                                        ActiveTab::Utilities,
+                                        "Utilities",
+                                        "Calcs, LUTs & FFmpeg",
+                                        IconName::Terminal,
+                                        ut_busy,
                                         cx,
                                     )),
                             ),

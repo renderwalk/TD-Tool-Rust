@@ -4,7 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use chrono::Local;
+use directories::ProjectDirs;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -21,7 +24,7 @@ pub enum RenameError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Separator {
     Underscore,
     Dash,
@@ -51,7 +54,7 @@ impl Separator {
     pub const ALL: [Separator; 4] = [Self::Underscore, Self::Dash, Self::Dot, Self::None];
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortOrder {
     NaturalAsc,
     NaturalDesc,
@@ -145,16 +148,58 @@ pub struct PlannedRename {
     pub status: RenameStatus,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutedOp {
     pub source: PathBuf,
     pub target: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenameBatch {
     pub was_copy: bool,
     pub ops: Vec<ExecutedOp>,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+pub fn rename_undo_history_path() -> Option<PathBuf> {
+    let dirs = ProjectDirs::from("com", "renderwalk", "TD-Tool")?;
+    Some(dirs.config_dir().join("rename_undo_history.json"))
+}
+
+pub fn load_rename_undo_history_from(path: &Path) -> Vec<RenameBatch> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<RenameBatch>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_rename_undo_history_to(path: &Path, history: &[RenameBatch]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(history)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    fs::write(path, json)
+}
+
+pub fn load_rename_undo_history() -> Vec<RenameBatch> {
+    rename_undo_history_path()
+        .map(|p| load_rename_undo_history_from(&p))
+        .unwrap_or_default()
+}
+
+pub fn save_rename_undo_history(history: &[RenameBatch]) {
+    if let Some(path) = rename_undo_history_path() {
+        let trimmed = if history.len() > 30 {
+            &history[history.len() - 30..]
+        } else {
+            history
+        };
+        let _ = save_rename_undo_history_to(&path, trimmed);
+    }
 }
 
 /// Natural sort comparator so `frame_2.png` comes before `frame_10.png`.
@@ -416,6 +461,8 @@ pub fn execute_rename(
         }
         return Ok(RenameBatch {
             was_copy: true,
+            description: format!("Copied {} file(s)", ops.len()),
+            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             ops,
         });
     }
@@ -449,6 +496,8 @@ pub fn execute_rename(
 
     Ok(RenameBatch {
         was_copy: false,
+        description: format!("Renamed {} file(s)", ops.len()),
+        timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         ops,
     })
 }
