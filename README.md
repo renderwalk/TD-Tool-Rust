@@ -1,8 +1,6 @@
 # TD-Tool (Technical Director's Tool)
 
-A cross-platform **Rust + GPUI** rebuild of [`renderwalk/TD-Tool`](https://github.com/renderwalk/TD-Tool), originally written in Python 2.6 + wxPython.
-
-Built for macOS, Windows, and Linux as a single native GPU-accelerated binary with zero runtime dependencies.
+A fast, cross-platform desktop suite built in Rust for 3D, VFX, and post-production workflows. TD-Tool combines a ProRes/EXR **Media Viewer** (color management, `.cube` LUTs, scopes, and A/B compare), an IDE-style **Projects** workspace and starter-file builder, a **Batch Transcoder** (with burn-ins, slates, watermarks, and delivery spec checks), a multi-renderer **CLI Render Queue**, a **Sequence Health Checker**, a **Sequence Renamer**, checksum-verified **Folder Sync**, an Automator-style **Flow** pipeline builder, and studio **Utilities** into a single lightweight native app for macOS, Windows, and Linux.
 
 ## Features
 
