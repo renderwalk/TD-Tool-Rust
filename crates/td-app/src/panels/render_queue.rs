@@ -8,6 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -981,27 +982,42 @@ impl Render for RenderQueuePanel {
                 section_card(cx)
                     .gap_2()
                     // Renderer Profile Selector Row
-                    .child(
+                    .child({
+                        let current_renderer = self.renderer;
+                        let rq_entity = cx.entity().downgrade();
                         div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .child(field_label("Renderer:", cx))
-                            .children(RendererKind::ALL.into_iter().enumerate().map(|(i, kind)| {
-                                let b = Button::new(("rq-kind", i))
-                                    .label(kind.label())
-                                    .xsmall()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.switch_renderer(kind, window, cx);
-                                    }));
-                                if self.renderer == kind {
-                                    b.primary()
-                                } else {
-                                    b.outline()
-                                }
-                            })),
-                    )
+                            .child(
+                                Button::new("rq-renderer-menu")
+                                    .label(format!("{} ▾", current_renderer.label()))
+                                    .outline()
+                                    .small()
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopLeft,
+                                        move |mut menu, _, _| {
+                                            menu = menu.label("CLI Renderer");
+                                            for kind in RendererKind::ALL {
+                                                let weak = rq_entity.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(kind.label())
+                                                        .checked(current_renderer == kind)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = weak.update(cx, |this, cx| {
+                                                                this.switch_renderer(
+                                                                    kind, window, cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            )
+                    })
                     // Executable Row
                     .child(
                         div()
@@ -1223,27 +1239,56 @@ impl Render for RenderQueuePanel {
                                 )
                             })
                             .when(!engine_opts.is_empty(), |el| {
+                                let current_engine = self.engine.clone();
+                                let active_engine_label = engine_opts
+                                    .iter()
+                                    .find(|(_, val)| *val == current_engine.as_str())
+                                    .map(|(label, _)| (*label).to_string())
+                                    .unwrap_or_else(|| {
+                                        if current_engine.is_empty() {
+                                            "Default".into()
+                                        } else {
+                                            current_engine.clone()
+                                        }
+                                    });
+                                let rq_entity_eng = cx.entity().downgrade();
                                 el.child(
                                     div()
                                         .flex()
-                                        .flex_wrap()
                                         .items_center()
-                                        .gap_1()
+                                        .gap_2()
                                         .ml_auto()
                                         .child(field_label("Engine:", cx))
-                                        .children(engine_opts.iter().enumerate().map(
-                                            |(i, &(label, val))| {
-                                                let active = self.engine == val;
-                                                let b = Button::new(("eng-btn", i))
-                                                    .label(label)
-                                                    .xsmall()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.engine = val.to_string();
-                                                        cx.notify();
-                                                    }));
-                                                if active { b.primary() } else { b.outline() }
-                                            },
-                                        )),
+                                        .child(
+                                            Button::new("rq-engine-menu")
+                                                .label(format!("{active_engine_label} ▾"))
+                                                .outline()
+                                                .small()
+                                                .dropdown_menu_with_anchor(
+                                                    Anchor::TopRight,
+                                                    move |mut menu, _, _| {
+                                                        menu = menu.label("Render Engine");
+                                                        for &(label, val) in engine_opts {
+                                                            let weak = rq_entity_eng.clone();
+                                                            menu = menu.item(
+                                                                PopupMenuItem::new(label)
+                                                                    .checked(current_engine == val)
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let _ = weak.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.engine =
+                                                                                    val.to_string();
+                                                                                cx.notify();
+                                                                            },
+                                                                        );
+                                                                    }),
+                                                            );
+                                                        }
+                                                        menu
+                                                    },
+                                                ),
+                                        ),
                                 )
                             }),
                     )

@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -530,25 +531,60 @@ impl Render for HealthCheckerPanel {
                 section_card(cx)
                     .gap_2()
                     // Presets bar
-                    .child(
+                    .child({
+                        let presets_menu = presets;
+                        let selected_preset = self.selected_preset.clone();
+                        let preset_btn_label = selected_preset
+                            .as_deref()
+                            .unwrap_or("Select Preset...")
+                            .to_string();
+                        let hc_entity_presets = cx.entity().downgrade();
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .child(field_label("Presets:", cx))
-                            .children(presets.into_iter().enumerate().map(|(i, preset)| {
-                                let is_sel =
-                                    self.selected_preset.as_deref() == Some(&preset.name);
-                                let label = preset.name.clone();
-                                let b = Button::new(("hc-preset", i))
-                                    .label(label)
-                                    .xsmall()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.apply_preset(&preset, window, cx);
-                                    }));
-                                if is_sel { b.primary() } else { b.outline() }
-                            }))
+                            .child(
+                                Button::new("hc-presets-menu")
+                                    .label(format!("{preset_btn_label} ▾"))
+                                    .outline()
+                                    .small()
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopLeft,
+                                        move |mut menu, _, _| {
+                                            menu = menu.label("Saved Health Check Presets");
+                                            if presets_menu.is_empty() {
+                                                menu = menu.item(
+                                                    PopupMenuItem::new("No saved presets")
+                                                        .disabled(true),
+                                                );
+                                            } else {
+                                                for preset in &presets_menu {
+                                                    let p_clone = preset.clone();
+                                                    let is_sel = selected_preset.as_deref()
+                                                        == Some(preset.name.as_str());
+                                                    let weak = hc_entity_presets.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(preset.name.clone())
+                                                            .checked(is_sel)
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = weak.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.apply_preset(
+                                                                            &p_clone, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                    );
+                                                }
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -565,7 +601,7 @@ impl Render for HealthCheckerPanel {
                                             .label("Save")
                                             .icon(IconName::Save)
                                             .outline()
-                                            .xsmall()
+                                            .small()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.save_preset(window, cx);
                                             })),
@@ -576,14 +612,14 @@ impl Render for HealthCheckerPanel {
                                                 .icon(IconName::Trash)
                                                 .tooltip("Delete selected preset")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.delete_selected_preset(cx);
                                                 })),
                                         )
                                     }),
-                            ),
-                    )
+                            )
+                    })
                     // Sequence Folder + Expected Range + Run Button
                     .child(
                         div()

@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -885,23 +886,60 @@ impl Render for TranscoderPanel {
             .child(
                 section_card(cx)
                     // Saved Presets Bar
-                    .child(
+                    .child({
+                        let presets_menu = self.presets.clone();
+                        let selected_preset = self.selected_preset.clone();
+                        let preset_btn_label = selected_preset
+                            .as_deref()
+                            .unwrap_or("Select Preset...")
+                            .to_string();
+                        let tc_entity_presets = cx.entity().downgrade();
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .child(field_label("Presets:", cx))
-                            .children(self.presets.clone().into_iter().enumerate().map(|(i, p)| {
-                                let active = self.selected_preset.as_deref() == Some(&p.name);
-                                let b = Button::new(("tc-preset", i))
-                                    .label(p.name.clone())
-                                    .xsmall()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.apply_preset(&p, window, cx);
-                                    }));
-                                if active { b.primary() } else { b.outline() }
-                            }))
+                            .child(
+                                Button::new("tc-saved-presets-menu")
+                                    .label(format!("{preset_btn_label} ▾"))
+                                    .outline()
+                                    .small()
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopLeft,
+                                        move |mut menu, _, _| {
+                                            menu = menu.label("Saved Transcoder Presets");
+                                            if presets_menu.is_empty() {
+                                                menu = menu.item(
+                                                    PopupMenuItem::new("No saved presets")
+                                                        .disabled(true),
+                                                );
+                                            } else {
+                                                for p in &presets_menu {
+                                                    let p_clone = p.clone();
+                                                    let active = selected_preset.as_deref()
+                                                        == Some(p.name.as_str());
+                                                    let weak = tc_entity_presets.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(p.name.clone())
+                                                            .checked(active)
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = weak.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.apply_preset(
+                                                                            &p_clone, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                    );
+                                                }
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -918,7 +956,7 @@ impl Render for TranscoderPanel {
                                             .label("Save")
                                             .icon(IconName::Save)
                                             .outline()
-                                            .xsmall()
+                                            .small()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.save_preset(window, cx);
                                             })),
@@ -929,14 +967,14 @@ impl Render for TranscoderPanel {
                                                 .icon(IconName::Trash)
                                                 .tooltip("Delete selected preset")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.delete_selected_preset(cx);
                                                 })),
                                         )
                                     }),
-                            ),
-                    )
+                            )
+                    })
                     // Mode Tabs + FFmpeg Status
                     .child(
                         div()
@@ -1035,40 +1073,57 @@ impl Render for TranscoderPanel {
                     })
                     // Video / Sequence Codec Settings
                     .when(self.mode != TranscodeMode::ImageToImage, |el| {
+                        let current_vpreset = self.video_preset;
+                        let current_scale = self.scale;
+                        let current_audio = self.audio;
+                        let tc_entity_preset = cx.entity().downgrade();
+                        let tc_entity_scale = cx.entity().downgrade();
+                        let tc_entity_audio = cx.entity().downgrade();
                         el.child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap_1()
-                                .child(field_label("Preset:", cx))
-                                .children(VideoPreset::ALL.into_iter().enumerate().map(|(i, p)| {
-                                    let b = Button::new(("tc-vpreset", i))
-                                        .label(p.label())
-                                        .xsmall()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.video_preset = p;
-                                            if p.uses_crf() {
-                                                let def = p.default_crf().to_string();
-                                                this.crf_input.update(cx, |st, cx| {
-                                                    st.set_value(def, window, cx)
-                                                });
-                                            }
-                                            cx.notify();
-                                        }));
-                                    if self.video_preset == p {
-                                        b.primary()
-                                    } else {
-                                        b.outline()
-                                    }
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
                                 .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(field_label("Preset:", cx))
+                                        .child(
+                                            Button::new("tc-vpreset-menu")
+                                                .label(format!("{} ▾", current_vpreset.label()))
+                                                .outline()
+                                                .small()
+                                                .dropdown_menu_with_anchor(
+                                                    Anchor::TopLeft,
+                                                    move |mut menu, _, _| {
+                                                        menu = menu.label("Video Codec Preset");
+                                                        for p in VideoPreset::ALL {
+                                                            let weak = tc_entity_preset.clone();
+                                                            menu = menu.item(
+                                                                PopupMenuItem::new(p.label())
+                                                                    .checked(current_vpreset == p)
+                                                                    .on_click(move |_, window, cx| {
+                                                                        let _ = weak.update(cx, |this, cx| {
+                                                                            this.video_preset = p;
+                                                                            if p.uses_crf() {
+                                                                                let def = p.default_crf().to_string();
+                                                                                this.crf_input.update(cx, |st, cx| {
+                                                                                    st.set_value(def, window, cx)
+                                                                                });
+                                                                            }
+                                                                            cx.notify();
+                                                                        });
+                                                                    }),
+                                                            );
+                                                        }
+                                                        menu
+                                                    },
+                                                ),
+                                        ),
+                                )
                                 .when(self.video_preset.uses_crf(), |row| {
                                     row.child(
                                         div()
@@ -1087,51 +1142,67 @@ impl Render for TranscoderPanel {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_1()
+                                        .gap_2()
                                         .child(field_label("Scale:", cx))
-                                        .children(ScalePreset::ALL.into_iter().enumerate().map(
-                                            |(i, s)| {
-                                                let b = Button::new(("tc-scale", i))
-                                                    .label(s.label())
-                                                    .xsmall()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.scale = s;
-                                                        cx.notify();
-                                                    }));
-                                                if self.scale == s {
-                                                    b.primary()
-                                                } else {
-                                                    b.outline()
-                                                }
-                                            },
-                                        )),
+                                        .child(
+                                            Button::new("tc-scale-menu")
+                                                .label(format!("{} ▾", current_scale.label()))
+                                                .outline()
+                                                .small()
+                                                .dropdown_menu_with_anchor(
+                                                    Anchor::TopLeft,
+                                                    move |mut menu, _, _| {
+                                                        menu = menu.label("Output Resolution");
+                                                        for s in ScalePreset::ALL {
+                                                            let weak = tc_entity_scale.clone();
+                                                            menu = menu.item(
+                                                                PopupMenuItem::new(s.label())
+                                                                    .checked(current_scale == s)
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let _ = weak.update(cx, |this, cx| {
+                                                                            this.scale = s;
+                                                                            cx.notify();
+                                                                        });
+                                                                    }),
+                                                            );
+                                                        }
+                                                        menu
+                                                    },
+                                                ),
+                                        ),
                                 )
                                 .when(self.mode == TranscodeMode::VideoToVideo, |row| {
                                     row.child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_1()
+                                            .gap_2()
                                             .child(field_label("Audio:", cx))
-                                            .children(
-                                                AudioOption::ALL.into_iter().enumerate().map(
-                                                    |(i, a)| {
-                                                        let b = Button::new(("tc-audio", i))
-                                                            .label(a.label())
-                                                            .xsmall()
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.audio = a;
-                                                                    cx.notify();
-                                                                },
-                                                            ));
-                                                        if self.audio == a {
-                                                            b.primary()
-                                                        } else {
-                                                            b.outline()
-                                                        }
-                                                    },
-                                                ),
+                                            .child(
+                                                Button::new("tc-audio-menu")
+                                                    .label(format!("{} ▾", current_audio.label()))
+                                                    .outline()
+                                                    .small()
+                                                    .dropdown_menu_with_anchor(
+                                                        Anchor::TopLeft,
+                                                        move |mut menu, _, _| {
+                                                            menu = menu.label("Audio Track");
+                                                            for a in AudioOption::ALL {
+                                                                let weak = tc_entity_audio.clone();
+                                                                menu = menu.item(
+                                                                    PopupMenuItem::new(a.label())
+                                                                        .checked(current_audio == a)
+                                                                        .on_click(move |_, _, cx| {
+                                                                            let _ = weak.update(cx, |this, cx| {
+                                                                                this.audio = a;
+                                                                                cx.notify();
+                                                                            });
+                                                                        }),
+                                                                );
+                                                            }
+                                                            menu
+                                                        },
+                                                    ),
                                             ),
                                     )
                                 })

@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -531,25 +532,62 @@ impl Render for FlowPanel {
                 section_card(cx)
                     .py_2()
                     .gap_2()
-                    .child(
+                    // Row 1: Workflows Dropdown + Save Flow / Delete on right
+                    .child({
+                        let wf_menu = workflows;
+                        let selected_wf = self.selected_workflow_name.clone();
+                        let wf_btn_label = selected_wf
+                            .as_deref()
+                            .unwrap_or("Select Workflow...")
+                            .to_string();
+                        let flow_entity_wf = cx.entity().downgrade();
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .child(field_label("Workflows:", cx))
-                            .children(workflows.into_iter().enumerate().map(|(i, wf)| {
-                                let active =
-                                    self.selected_workflow_name.as_deref() == Some(&wf.name);
-                                let b = Button::new(("fl-wf", i))
-                                    .label(wf.name.clone())
-                                    .xsmall()
+                            .child(
+                                Button::new("fl-workflows-menu")
+                                    .label(format!("{wf_btn_label} ▾"))
+                                    .outline()
+                                    .small()
                                     .disabled(self.is_running)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.load_workflow(&wf, window, cx);
-                                    }));
-                                if active { b.primary() } else { b.outline() }
-                            }))
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopLeft,
+                                        move |mut menu, _, _| {
+                                            menu = menu.label("Saved Workflows");
+                                            if wf_menu.is_empty() {
+                                                menu = menu.item(
+                                                    PopupMenuItem::new("No saved workflows")
+                                                        .disabled(true),
+                                                );
+                                            } else {
+                                                for wf in &wf_menu {
+                                                    let wf_clone = wf.clone();
+                                                    let active = selected_wf.as_deref()
+                                                        == Some(wf.name.as_str());
+                                                    let weak = flow_entity_wf.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(wf.name.clone())
+                                                            .checked(active)
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = weak.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.load_workflow(
+                                                                            &wf_clone, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                    );
+                                                }
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -558,7 +596,7 @@ impl Render for FlowPanel {
                                     .ml_auto()
                                     .child(
                                         div()
-                                            .w(px(155.))
+                                            .w(px(160.))
                                             .child(Input::new(&self.workflow_name_input).small()),
                                     )
                                     .child(
@@ -566,7 +604,7 @@ impl Render for FlowPanel {
                                             .label("Save Flow")
                                             .icon(IconName::Save)
                                             .outline()
-                                            .xsmall()
+                                            .small()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.save_workflow(window, cx);
                                             })),
@@ -577,15 +615,15 @@ impl Render for FlowPanel {
                                                 .icon(IconName::Trash)
                                                 .tooltip("Delete selected workflow")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.delete_selected_workflow(window, cx);
                                                 })),
                                         )
                                     }),
-                            ),
-                    )
-                    // Add Step Action Strip
+                            )
+                    })
+                    // Row 2: Add Step Action Strip
                     .child(
                         div()
                             .flex()
@@ -1200,29 +1238,51 @@ impl FlowPanel {
                     .filter(|p| p.renderer == *renderer)
                     .map(|p| p.name.clone())
                     .collect();
+                let current_renderer = *renderer;
+                let flow_entity = cx.entity().downgrade();
                 container = container
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .child(field_label("Renderer:", cx))
-                            .children(RendererKind::ALL.into_iter().enumerate().map(|(i, r)| {
-                                let b = Button::new(("fl-renk", i))
-                                    .label(r.short_label())
-                                    .xsmall()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(s) = this.active_workflow.steps.get_mut(idx)
-                                            && let FlowStepKind::RenderScene { renderer, .. } =
-                                                &mut s.kind
-                                        {
-                                            *renderer = r;
-                                        }
-                                        cx.notify();
-                                    }));
-                                if *renderer == r { b.primary() } else { b.outline() }
-                            })),
+                            .child(
+                                Button::new("fl-renderer-menu")
+                                    .label(format!("{} ▾", current_renderer.label()))
+                                    .outline()
+                                    .small()
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopLeft,
+                                        move |mut menu, _, _| {
+                                            menu = menu.label("CLI Renderer");
+                                            for r in RendererKind::ALL {
+                                                let weak = flow_entity.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(r.label())
+                                                        .checked(current_renderer == r)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = weak.update(cx, |this, cx| {
+                                                                if let Some(s) = this
+                                                                    .active_workflow
+                                                                    .steps
+                                                                    .get_mut(idx)
+                                                                    && let FlowStepKind::RenderScene {
+                                                                        renderer,
+                                                                        ..
+                                                                    } = &mut s.kind
+                                                                {
+                                                                    *renderer = r;
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            ),
                     )
                     .child(
                         div()

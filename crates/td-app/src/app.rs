@@ -14,7 +14,7 @@ use td_core::config::{AppConfig, AppTheme, save_config};
 
 use crate::panels::flow_panel::FlowPanel;
 use crate::panels::health_checker::{HealthCheckerPanel, SendToRenderQueueEvent};
-use crate::panels::project_builder::ProjectBuilderPanel;
+use crate::panels::project_builder::{OpenInViewerEvent, ProjectBuilderPanel};
 use crate::panels::renamer_panel::RenamerPanel;
 use crate::panels::render_queue::RenderQueuePanel;
 use crate::panels::sync_panel::SyncPanel;
@@ -89,6 +89,13 @@ impl TdToolApp {
                 cx.notify();
             },
         );
+        let proj_viewer_sub = cx.subscribe_in(
+            &project_builder,
+            window,
+            |this, _, ev: &OpenInViewerEvent, window, cx| {
+                this.open_in_viewer(ev.0.clone(), window, cx);
+            },
+        );
 
         let initial_open = pending_opens
             .lock()
@@ -139,7 +146,7 @@ impl TdToolApp {
             viewer_panel,
             flow_panel,
             utilities_panel,
-            _subscriptions: vec![hc_sub],
+            _subscriptions: vec![hc_sub, proj_viewer_sub],
         }
     }
 
@@ -337,21 +344,21 @@ impl Render for TdToolApp {
                                         cx,
                                     ))
                                     .child(self.nav_item(
+                                        "nav-project",
+                                        ActiveTab::ProjectBuilder,
+                                        "Projects",
+                                        "Workspace & templates",
+                                        IconName::ListTree,
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(self.nav_item(
                                         "nav-transcode",
                                         ActiveTab::Transcoder,
                                         "Transcoder",
                                         "Video, seq & images",
                                         IconName::Film,
                                         tc_busy,
-                                        cx,
-                                    ))
-                                    .child(self.nav_item(
-                                        "nav-project",
-                                        ActiveTab::ProjectBuilder,
-                                        "Project Builder",
-                                        "Folder templates",
-                                        IconName::ListTree,
-                                        false,
                                         cx,
                                     ))
                                     .child(self.nav_item(

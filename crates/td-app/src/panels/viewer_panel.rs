@@ -2086,23 +2086,60 @@ impl Render for ViewerPanel {
                             }),
                     )
                     // Row 3: Unified Viewer Presets
-                    .child(
+                    .child({
+                        let presets_menu = self.presets.clone();
+                        let selected_preset = self.selected_preset.clone();
+                        let preset_btn_label = selected_preset
+                            .as_deref()
+                            .unwrap_or("Select Preset...")
+                            .to_string();
+                        let vw_entity_presets = cx.entity().downgrade();
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .child(field_label("Presets:", cx))
-                            .children(self.presets.clone().into_iter().enumerate().map(|(i, p)| {
-                                let active = self.selected_preset.as_deref() == Some(&p.name);
-                                let b = Button::new(("vw-preset", i))
-                                    .label(p.name.clone())
-                                    .xsmall()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.apply_preset(&p, window, cx);
-                                    }));
-                                if active { b.primary() } else { b.outline() }
-                            }))
+                            .child(
+                                Button::new("vw-presets-menu")
+                                    .label(format!("{preset_btn_label} ▾"))
+                                    .outline()
+                                    .small()
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopLeft,
+                                        move |mut menu, _, _| {
+                                            menu = menu.label("Saved Viewer Presets");
+                                            if presets_menu.is_empty() {
+                                                menu = menu.item(
+                                                    PopupMenuItem::new("No saved presets")
+                                                        .disabled(true),
+                                                );
+                                            } else {
+                                                for p in &presets_menu {
+                                                    let p_clone = p.clone();
+                                                    let active = selected_preset.as_deref()
+                                                        == Some(p.name.as_str());
+                                                    let weak = vw_entity_presets.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(p.name.clone())
+                                                            .checked(active)
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = weak.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.apply_preset(
+                                                                            &p_clone, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                    );
+                                                }
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -2119,7 +2156,7 @@ impl Render for ViewerPanel {
                                             .label("Save")
                                             .icon(IconName::Save)
                                             .outline()
-                                            .xsmall()
+                                            .small()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.save_preset(window, cx);
                                             })),
@@ -2130,14 +2167,14 @@ impl Render for ViewerPanel {
                                                 .icon(IconName::Trash)
                                                 .tooltip("Delete selected preset")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.delete_selected_preset(cx);
                                                 })),
                                         )
                                     }),
-                            ),
-                    ),
+                            )
+                    }),
             )
             // Center Area: Viewport Canvas + Optional Collapsible Scopes & Pixel Inspector Drawer
             .child(
